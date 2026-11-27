@@ -6,6 +6,7 @@ import itertools
 import math
 import ssl
 import time
+from statistics import NormalDist
 import urllib.request
 from collections import defaultdict
 from pathlib import Path
@@ -60,6 +61,11 @@ GAP_PROB = 0.06
 GAP_SIZE = 0.030
 MIN_BUCKET = 30
 K_FOLDS, PCT_EMBARGO = 5, 0.01
+K_INNER = 4
+PLATT_RIDGE = 1e-3
+N_BOOT = 1000
+BOOT_BLOCK = "Q"
+HOLDOUT_FRAC = 0.15
 N_GROUPS, K_TEST, P_MIN = 8, 2, 0.55
 STEP_SIZE, KELLY_FRAC = 0.10, 0.25
 S_PBO = 8
@@ -688,7 +694,58 @@ def bucket_table_w(ev: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
             if (~wins).any() else np.nan,
             "expectancy_w": float((w * r).sum() / sw),
         })
-    return ev.groupby(keys).apply(_agg, include_groups=False).reset_index()
+    tab = ev.groupby(keys).apply(_agg, include_groups=False).reset_index()
+    boot = block_bootstrap(ev, keys)
+    return pd.concat([tab, boot.reset_index(drop=True)], axis=1)
+
+
+def bh_qvalues(p: np.ndarray) -> np.ndarray:
+    p = np.asarray(p, dtype=float)
+    q = np.full_like(p, np.nan)
+    ok = np.isfinite(p)
+    m = int(ok.sum())
+    if not m:
+        return q
+    pv = p[ok]
+    order = np.argsort(pv)
+    ranked = pv[order] * m / np.arange(1, m + 1)
+    ranked = np.minimum.accumulate(ranked[::-1])[::-1]
+    out = np.empty(m)
+    out[order] = np.minimum(ranked, 1.0)
+    q[ok] = out
+    return q
+
+
+def block_bootstrap(ev: pd.DataFrame, keys: list[str], n_boot: int = N_BOOT,
+                    freq: str = BOOT_BLOCK, seed: int = SEED) -> pd.DataFrame:
+    grp = ev.groupby(keys).ngroup()
+    w = ev["weight"].to_numpy(dtype=float)
+    frame = pd.DataFrame({
+        "blk": ev["t0"].dt.to_period(freq).astype(str).values,
+        "grp": grp.values, "w": w,
+        "wy": w * ev["success"].to_numpy(dtype=float),
+        "wr": w * ev["net_ret"].to_numpy(dtype=float)})
+    sums = frame.groupby(["blk", "grp"])[["w", "wy", "wr"]].sum()
+    W = sums["w"].unstack(fill_value=0.0)
+    WY = sums["wy"].unstack(fill_value=0.0).reindex_like(W)
+    WR = sums["wr"].unstack(fill_value=0.0).reindex_like(W)
+    n_blk = len(W)
+    rng = np.random.default_rng(seed)
+    counts = rng.multinomial(n_blk, np.full(n_blk, 1.0 / n_blk),
+                             size=n_boot).astype(float)
+    sw = counts @ W.values
+    with np.errstate(invalid="ignore", divide="ignore"):
+        p_b = (counts @ WY.values) / sw
+        e_b = (counts @ WR.values) / sw
+    p_lo, p_hi = np.nanpercentile(p_b, [2.5, 97.5], axis=0)
+    e_lo, e_hi = np.nanpercentile(e_b, [2.5, 97.5], axis=0)
+    valid = np.isfinite(e_b)
+    p_val = (1 + ((e_b <= 0) & valid).sum(axis=0)) / (1 + valid.sum(axis=0))
+    out = pd.DataFrame({"P_boot_low": p_lo, "P_boot_high": p_hi,
+                        "E_boot_low": e_lo, "E_boot_high": e_hi,
+                        "p_value": p_val, "q_value": bh_qvalues(p_val)},
+                       index=W.columns)
+    return out.reindex(range(int(grp.max()) + 1))
 
 
 def _carry(basis_t0: float, side: int) -> str:
@@ -786,20 +843,24 @@ def _logit(p: float, eps: float = 1e-6) -> float:
 
 
 def fit_platt_weighted(logit_x: np.ndarray, y: np.ndarray, w: np.ndarray,
-                       iters: int = 200, lr: float = 0.3) -> tuple[float, float]:
-    a, b = 1.0, 0.0
+                       ridge: float = PLATT_RIDGE, iters: int = 50
+                       ) -> tuple[float, float]:
+    prior = np.array([1.0, 0.0])
     sw = w.sum()
-    if sw <= 0 or len(np.unique(y)) < 2:
-        return a, b
-    wn = w / sw * len(w)
+    if len(w) == 0 or sw <= 0 or len(np.unique(y)) < 2:
+        return 1.0, 0.0
+    wn = w / sw
+    X = np.column_stack([logit_x, np.ones_like(logit_x)])
+    beta = prior.copy()
     for _ in range(iters):
-        p = 1.0 / (1.0 + np.exp(-(a * logit_x + b)))
-        g = p - y
-        ga = float(np.sum(wn * g * logit_x)) / len(w)
-        gb = float(np.sum(wn * g)) / len(w)
-        a -= lr * ga
-        b -= lr * gb
-    return a, b
+        p = 1.0 / (1.0 + np.exp(-(X @ beta)))
+        grad = X.T @ (wn * (p - y)) + ridge * (beta - prior)
+        hess = (X * (wn * p * (1.0 - p))[:, None]).T @ X + ridge * np.eye(2)
+        step = np.linalg.solve(hess, grad)
+        beta -= step
+        if np.max(np.abs(step)) < 1e-10:
+            break
+    return float(beta[0]), float(beta[1])
 
 
 def apply_platt(p_hat: float, ab: tuple[float, float]) -> float:
@@ -807,44 +868,66 @@ def apply_platt(p_hat: float, ab: tuple[float, float]) -> float:
     return 1.0 / (1.0 + math.exp(-(a * _logit(p_hat) + b)))
 
 
+def _group_stats(g: pd.DataFrame) -> tuple[float, float, float, float]:
+    w, y, r = g["weight"].values, g["success"].values, g["net_ret"].values
+    sw = w.sum()
+    neff = sw**2 / (w**2).sum()
+    p = float((w * y).sum() / sw)
+    lo, _ = wilson_ci(p * neff, neff)
+    wins = r > 0
+    if wins.any() and (~wins).any():
+        b = ((w[wins] * r[wins]).sum() / w[wins].sum()) \
+            / abs((w[~wins] * r[~wins]).sum() / w[~wins].sum())
+    else:
+        b = np.nan
+    return p, float(lo), float(b), float(neff)
+
+
+def _bucket_stats(train: pd.DataFrame) -> tuple[dict, dict, dict, tuple]:
+    d3 = {k: _group_stats(g)
+          for k, g in train.groupby(["vol_ter", "corr_ter", "carry"])}
+    d2 = {k: _group_stats(g) for k, g in train.groupby(["vol_ter", "carry"])}
+    d1 = {k: _group_stats(g) for k, g in train.groupby("vol_ter")}
+    return d3, d2, d1, _group_stats(train)
+
+
+def _bucket_lookup(st: tuple, vt: int, ct: int, carry: str
+                   ) -> tuple[float, float, float, float]:
+    d3, d2, d1, dg = st
+    for key, d in (((vt, ct, carry), d3), ((vt, carry), d2)):
+        if key in d and d[key][3] >= MIN_BUCKET:
+            return d[key]
+    return d1.get(vt, dg)
+
+
+def _oof_bucket_p(train: pd.DataFrame, k_inner: int = K_INNER) -> pd.Series:
+    tr = train.sort_values("t0")
+    emb = (tr["t1"].max() - tr["t0"].min()) * PCT_EMBARGO
+    out = pd.Series(np.nan, index=tr.index)
+    for block in np.array_split(np.arange(len(tr)), k_inner):
+        if not len(block):
+            continue
+        te = tr.iloc[block]
+        t_start, t_end = te["t0"].min(), te["t1"].max()
+        fit = tr[~purge_mask(tr, t_start, t_end, t_end + emb)]
+        if fit.empty:
+            continue
+        st = _bucket_stats(fit)
+        out.loc[te.index] = [_bucket_lookup(st, vt, ct, c)[0] for vt, ct, c
+                             in zip(te["vol_ter"], te["corr_ter"], te["carry"])]
+    return out.reindex(train.index)
+
+
 def fit_bucket_maps(train: pd.DataFrame):
-    def stats(g: pd.DataFrame):
-        w, y, r = g["weight"].values, g["success"].values, g["net_ret"].values
-        sw = w.sum()
-        neff = sw**2 / (w**2).sum()
-        p = float((w * y).sum() / sw)
-        lo, _ = wilson_ci(p * neff, neff)
-        wins = r > 0
-        if wins.any() and (~wins).any():
-            b = ((w[wins] * r[wins]).sum() / w[wins].sum()) \
-                / abs((w[~wins] * r[~wins]).sum() / w[~wins].sum())
-        else:
-            b = np.nan
-        return p, float(lo), float(b), float(neff)
-
-    d3 = {k: stats(g) for k, g in train.groupby(["vol_ter", "corr_ter", "carry"])}
-    d2 = {k: stats(g) for k, g in train.groupby(["vol_ter", "carry"])}
-    d1 = {k: stats(g) for k, g in train.groupby("vol_ter")}
-    dg = stats(train)
-
-    def _bucket_p(row) -> float:
-        for key, d in (((row["vol_ter"], row["corr_ter"], row["carry"]), d3),
-                       ((row["vol_ter"], row["carry"]), d2)):
-            if key in d and d[key][3] >= MIN_BUCKET:
-                return d[key][0]
-        return d1.get(row["vol_ter"], dg)[0]
-
-    phat_tr = train.apply(_bucket_p, axis=1).values
-    ab = fit_platt_weighted(np.array([_logit(p) for p in phat_tr]),
-                            train["success"].values.astype(float),
-                            train["weight"].values)
+    st = _bucket_stats(train)
+    p_oof = _oof_bucket_p(train)
+    ok = p_oof.notna().values
+    ab = fit_platt_weighted(np.array([_logit(p) for p in p_oof.values[ok]]),
+                            train["success"].values[ok].astype(float),
+                            train["weight"].values[ok])
 
     def f(vt: int, ct: int, carry: str) -> tuple[float, float, float, float]:
-        for key, d in (((vt, ct, carry), d3), ((vt, carry), d2)):
-            if key in d and d[key][3] >= MIN_BUCKET:
-                s = d[key]
-                return s[0], s[1], s[2], apply_platt(s[0], ab)
-        s = d1.get(vt, dg)
+        s = _bucket_lookup(st, vt, ct, carry)
         return s[0], s[1], s[2], apply_platt(s[0], ab)
     return f
 
@@ -927,11 +1010,13 @@ def calibration_oos(panel: dict, ev: pd.DataFrame, out_dir: Path,
     br_raw, br_cal = _brier_w(y, p_raw, w), _brier_w(y, p_cal, w)
     print("\n--- [CALIBRATION] OOS validation (Purged K-Fold + embargo) ---")
     print(f"log-loss (AFML 9.4): raw {ll_raw:.4f} -> calibrated "
-          f"{ll_cal:.4f}  ({'improved' if ll_cal < ll_raw else 'no improvement'})")
+          f"{ll_cal:.4f}  (change {ll_cal - ll_raw:+.4f})")
     print(f"Brier:               raw {br_raw:.4f} -> calibrated "
-          f"{br_cal:.4f}")
-    print("(calibration is an ENGINEERING CHOICE - AFML does not cover "
-          "calibration;\n log-loss penalizes confident mistakes: AFML 9.4)")
+          f"{br_cal:.4f}  (change {br_cal - br_raw:+.4f})")
+    print("(Platt fitted on out-of-fold bucket predictions from an inner "
+          f"purged {K_INNER}-fold split;\n calibration is an ENGINEERING "
+          "CHOICE - AFML does not cover it; log-loss penalizes confident "
+          "mistakes: AFML 9.4)")
 
     def _reliab(p):
         edges = np.linspace(0, 1, 11)
@@ -981,6 +1066,33 @@ def bet_size_kelly(p_lo: float, b: float, frac: float = KELLY_FRAC) -> float:
 
 def discrete_signal(m: float, step: float = STEP_SIZE) -> float:
     return float(np.clip(round(m / step) * step, 0.0, 1.0))
+
+
+def annualized_sharpe(x: pd.Series) -> float:
+    s = float(x.std())
+    return float(x.mean() / s * np.sqrt(252)) if s > 0 else np.nan
+
+
+def deflated_sharpe(returns: pd.DataFrame) -> dict:
+    srs = (returns.mean() / returns.std(ddof=1)).replace(
+        [np.inf, -np.inf], np.nan).dropna()
+    n = len(srs)
+    if n < 2:
+        return {}
+    best = srs.idxmax()
+    x = returns[best].dropna().to_numpy(dtype=float)
+    sr = float(srs[best])
+    z = (x - x.mean()) / x.std(ddof=0)
+    g3, g4 = float(np.mean(z**3)), float(np.mean(z**4))
+    nd = NormalDist()
+    emc = 0.5772156649015329
+    sr0 = math.sqrt(float(srs.var(ddof=1))) * (
+        (1 - emc) * nd.inv_cdf(1 - 1 / n) + emc * nd.inv_cdf(1 - 1 / (n * math.e)))
+    denom = 1 - g3 * sr + (g4 - 1) / 4 * sr**2
+    dsr = (nd.cdf((sr - sr0) * math.sqrt(len(x) - 1) / math.sqrt(denom))
+           if denom > 0 else np.nan)
+    return {"best": best, "n_trials": n, "sr_ann": sr * math.sqrt(252),
+            "sr0_ann": sr0 * math.sqrt(252), "dsr": dsr}
 
 
 def _daily_flows(lvl: pd.DataFrame, ev: pd.DataFrame) -> pd.DataFrame:
@@ -1116,6 +1228,14 @@ def pbo_cscv(panel: dict, out_dir: Path) -> tuple[np.ndarray, float]:
     print(f"most frequent IS winner: {top.index[0]} "
           f"({top.iloc[0]}/{len(winners)}); N={len(N_GRID)} -> lambda "
           f"bounded to +/-{math.log(len(N_GRID)):.2f}")
+    ds = deflated_sharpe(M)
+    if ds:
+        print(f"Deflated Sharpe (Bailey & Lopez de Prado 2014): best of "
+              f"{ds['n_trials']} windows = {ds['best']}, SR {ds['sr_ann']:+.3f}; "
+              f"expected max SR of {ds['n_trials']} null trials "
+              f"{ds['sr0_ann']:.3f} -> DSR = {ds['dsr']:.1%}")
+        print("(DSR = probability that the best window's true Sharpe beats "
+              "what pure selection luck would produce; > 95% is the usual bar)")
 
     entry = pd.DataFrame([{
         "time": pd.Timestamp.now().isoformat(timespec="seconds"),
@@ -1123,6 +1243,8 @@ def pbo_cscv(panel: dict, out_dir: Path) -> tuple[np.ndarray, float]:
         "splits": len(lam), "PBO": round(pbo, 4),
         "median_lambda": round(float(np.median(lam)), 4),
         "is_winner": top.index[0],
+        "best_full_sample": ds.get("best"),
+        "dsr": round(float(ds["dsr"]), 4) if ds else np.nan,
     }])
     log_path = out_dir / "pbo_log.csv"
     entry.to_csv(log_path, mode="a", header=not log_path.exists(), index=False)
@@ -1325,8 +1447,8 @@ def fig_thesis(tab: pd.DataFrame, path: Path) -> None:
         if key in t.index:
             r = t.loc[key]
             p.append(r["P_success_w"])
-            err_lo.append(r["P_success_w"] - r["CI_low"])
-            err_hi.append(r["CI_high"] - r["P_success_w"])
+            err_lo.append(max(r["P_success_w"] - r["P_boot_low"], 0.0))
+            err_hi.append(max(r["P_boot_high"] - r["P_success_w"], 0.0))
             neff.append(r["N_eff"])
         else:
             p.append(np.nan)
@@ -1342,7 +1464,8 @@ def fig_thesis(tab: pd.DataFrame, path: Path) -> None:
             ax.text(i, 0.03, f"Neff={ni:.0f}", ha="center", fontsize=8)
     ax.axhline(0.5, color="k", ls="--", lw=0.9, label="coin flip (0.5)")
     ax.set_xticks(x, labels, fontsize=8)
-    ax.set_ylabel("P(success), weighted, Wilson CI (N_eff)")
+    ax.set_ylabel(f"P(success), weighted, 95% block-bootstrap CI "
+                  f"({BOOT_BLOCK} blocks)")
     ax.set_title("THESIS: term structure vs momentum success\n"
                  "(Miffre-Rallis mechanism; markets with C1/C2 basis, "
                  "pooled windows)")
@@ -1427,6 +1550,63 @@ def audit_real_rolls(panel: dict, out_dir: Path) -> None:
                                     "before expiry)")
 
 
+def split_holdout(panel: dict, frac: float = HOLDOUT_FRAC
+                  ) -> tuple[dict, pd.Timestamp | None]:
+    if frac <= 0:
+        return panel, None
+    idx = panel["lvl"].index
+    start = idx[int(len(idx) * (1.0 - frac))]
+    research = {k: v for k, v in panel.items() if k not in ("rho", "corr_ter")}
+    for k, v in research.items():
+        if isinstance(v, pd.DataFrame):
+            research[k] = v.loc[v.index < start]
+    return research, start
+
+
+def holdout_evaluation(panel: dict, start: pd.Timestamp, out_dir: Path) -> None:
+    lvl = panel["lvl"]
+    print(f"\n=== HOLDOUT (untouched until now): {start.date()} .. "
+          f"{lvl.index[-1].date()} ===")
+    strat = sequential_events(panel)
+    train = strat[strat["t1"] < start]
+    test = strat[strat["t0"] >= start]
+    if train.empty or test.empty:
+        print("too few events around the holdout split - skipping.")
+        return
+    maps = fit_bucket_maps(train)
+    pm = [maps(int(v), int(c), k) for v, c, k
+          in zip(test["vol_ter"], test["corr_ter"], test["carry"])]
+    sizes = {
+        "base": np.ones(len(test)),
+        "filter": np.array([float(t[0] >= P_MIN) for t in pm]),
+        "cdf": np.array([discrete_signal(bet_size_cdf(t[3])) for t in pm]),
+        "kelly": np.array([discrete_signal(bet_size_kelly(t[1], t[2]))
+                           for t in pm]),
+    }
+    hold_idx = lvl.index[lvl.index >= start]
+    rows = []
+    for rule, m in sizes.items():
+        flows = (_daily_flows(lvl, test.assign(size=m)).loc[hold_idx]
+                 .sum(axis=1) / lvl.shape[1])
+        rows.append({"rule": rule, "events": len(test),
+                     "mean_exposure": float(m.mean()),
+                     "sharpe": annualized_sharpe(flows)})
+    res = pd.DataFrame(rows)
+    res.to_csv(out_dir / "holdout.csv", index=False)
+    print(f"layer B: maps fitted on {len(train)} events that ended before the "
+          f"holdout; applied to {len(test)} holdout events")
+    print(res.to_string(index=False, float_format=lambda x: f"{x: .3f}"))
+    ev_a = build_events(panel)
+    hold_a = ev_a[(ev_a["t0"] >= start) & (ev_a["carry"] != "none")]
+    if len(hold_a):
+        print("\n--- holdout replication of the carry thesis (layer A, markets "
+              "with a basis) ---")
+        print(bucket_table_w(hold_a, ["carry"]).to_string(
+            index=False, float_format=lambda x: f"{x: .4f}"))
+    print("(evaluate the holdout ONCE: re-tuning after looking at it turns it "
+          "into in-sample data)")
+
+
 def main() -> None:
     global USE_SYNTHETIC
     ap = argparse.ArgumentParser(
@@ -1454,6 +1634,15 @@ def main() -> None:
                   "splice WITHOUT roll adjustment - contango/backwardation\n"
                   " gaps leak into Donchian signals (especially live cattle "
                   "and coffee). No free C2 data exists for them.")
+
+    full_panel = panel
+    panel, holdout_start = split_holdout(full_panel)
+    lvl = panel["lvl"]
+    if holdout_start is not None:
+        print(f"Research window: {lvl.index[0].date()} .. "
+              f"{lvl.index[-1].date()}; holdout from {holdout_start.date()} "
+              f"({HOLDOUT_FRAC:.0%} of sessions) stays untouched until the "
+              "final section.")
 
     if panel["true_spread"] is not None:
         rows = []
@@ -1604,11 +1793,13 @@ def main() -> None:
         fig_cpcv(paths, OUT / "fig5_cpcv_sharpe.png")
 
     pbo_cscv(panel, OUT)
+    if holdout_start is not None:
+        holdout_evaluation(full_panel, holdout_start, OUT)
     demo_roll_handling(OUT)
 
     print(f"\nResults saved to: {OUT.resolve()}")
     print("Files: fig1-fig8 (.png), success_cloud.csv, basis_thesis.csv, "
-          "time_budget.csv, portfolio_clock.csv, pbo_log.csv")
+          "time_budget.csv, portfolio_clock.csv, pbo_log.csv, holdout.csv")
 
 
 if __name__ == "__main__":

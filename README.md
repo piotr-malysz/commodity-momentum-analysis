@@ -37,10 +37,23 @@ Downloads are cached in `data/` (Yahoo: 1 day, EIA: 30 days). Data files are not
    2 bp.
 5. **Features**: volatility tercile vs own history, average pairwise correlation tercile, and
    carry alignment (long in backwardation / short in contango).
-6. **Validation**: weighted success tables with Wilson intervals on effective N, Platt
-   calibration checked out-of-sample, CPCV Sharpe paths for four sizing rules (base, step filter,
-   CDF sizing, fractional Kelly on the lower Wilson bound), and PBO over the window grid.
-7. **Diagnostics**: roll-date audit against the data, Corwin-Schultz recovery checks on synthetic
+6. **Validation**:
+   - Weighted success tables with Wilson intervals on effective N, plus a **block bootstrap**
+     (whole calendar quarters resampled together, so dependence across markets and over time is
+     kept) for 95% intervals of P(success) and expectancy, a one-sided p-value for
+     expectancy > 0 and **Benjamini-Hochberg q-values** within each table.
+   - **Platt calibration fitted on out-of-fold predictions** from an inner purged K-fold split
+     (weighted logistic regression, Newton steps, small ridge toward the identity map), then
+     checked out-of-sample with log-loss and Brier score.
+   - CPCV Sharpe paths for four sizing rules (base, step filter, CDF sizing, fractional Kelly on
+     the lower Wilson bound).
+   - PBO over the window grid and the **Deflated Sharpe Ratio** of the best window
+     (Bailey & Lopez de Prado 2014), which corrects for picking the best of 8 trials.
+7. **Holdout**: the last `HOLDOUT_FRAC` of sessions (15%) is excluded from everything above.
+   At the end, maps are fitted only on events that finished before the holdout and applied once
+   to holdout events (Sharpe per sizing rule), and the carry thesis is re-tested on holdout
+   events.
+8. **Diagnostics**: roll-date audit against the data, Corwin-Schultz recovery checks on synthetic
    data, and an operational (variance) clock decomposition.
 
 ## Usage
@@ -74,6 +87,9 @@ All settings are module-level constants at the top of `momentum_analysis.py`:
 | `N_GRID` | Donchian windows tested |
 | `PT_MULT`, `SL_MULT`, `H_VERT` | Triple-barrier settings |
 | `COST_MIN` | Cost floor (fraction of price) |
+| `HOLDOUT_FRAC` | Share of the most recent sessions kept as an untouched holdout (0 disables it) |
+| `K_INNER`, `PLATT_RIDGE` | Inner folds and ridge strength for out-of-fold Platt calibration |
+| `N_BOOT`, `BOOT_BLOCK` | Bootstrap draws and block length (pandas period alias, `"Q"` = quarter) |
 
 RBOB gasoline can be added to `EIA_MARKETS` with series `pet/EER_EPMRR_PE1_Y35NY_DPG` /
 `pet/EER_EPMRR_PE2_Y35NY_DPG`, rule `RB` and ticker `RB=F`; it starts in 2005-10 and shortens the
@@ -92,7 +108,15 @@ common window.
 | `fig7_basis_thesis.png` | P(success) by basis state and trade side |
 | `fig8_calibration.png` | Reliability diagram, raw vs Platt-calibrated |
 | `success_cloud.csv`, `basis_thesis.csv`, `time_budget.csv`, `portfolio_clock.csv` | Tables behind the figures |
-| `pbo_log.csv` | Appended log of PBO runs |
+| `holdout.csv` | Holdout Sharpe and exposure per sizing rule |
+| `pbo_log.csv` | Appended log of PBO and Deflated Sharpe runs |
+
+Columns of the success tables: `P_success_w` (uniqueness-weighted share of trades with a positive
+net result), `CI_low` / `CI_high` (Wilson, assumes independent events), `P_boot_*` and
+`E_boot_*` (block-bootstrap 95% intervals for P(success) and expectancy), `p_value`
+(H0: expectancy <= 0) and `q_value` (Benjamini-Hochberg within the table). When the Wilson and
+bootstrap intervals disagree, trust the bootstrap: same-day breakouts in correlated markets are
+not independent.
 
 ## Known limitations
 
