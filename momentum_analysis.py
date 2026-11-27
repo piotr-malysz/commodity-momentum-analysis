@@ -1,0 +1,1615 @@
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import itertools
+import math
+import ssl
+import time
+import urllib.request
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib import cm, colors
+
+try:
+    import yfinance as yf
+except ImportError:
+    yf = None
+
+USE_SYNTHETIC = False
+
+YAHOO_SYMBOLS = {
+    "gold": "GC=F", "silver": "SI=F", "copper": "HG=F",
+    "coffee": "KC=F", "live_cattle": "LE=F",
+}
+EIA_MARKETS: dict[str, dict] = {
+    "wti_crude": {"c1": "pet/RCLC1", "c2": "pet/RCLC2",
+                  "rule": "CL", "ohlc": "CL=F"},
+    "henry_hub_gas": {"c1": "ng/RNGC1", "c2": "ng/RNGC2",
+                      "rule": "NG", "ohlc": "NG=F"},
+    "heating_oil": {"c1": "pet/EER_EPD2F_PE1_Y35NY_DPG",
+                    "c2": "pet/EER_EPD2F_PE2_Y35NY_DPG",
+                    "rule": "HO", "ohlc": "HO=F"},
+}
+EIA_FILES: dict[str, tuple] = {}
+
+EIA_URL = "https://www.eia.gov/dnav/{category}/hist_xls/{sid}d.xls"
+DATA_DIR = Path("data")
+YAHOO_CACHE_DAYS = 1.0
+EIA_CACHE_DAYS = 30.0
+COMMON_WINDOW = True
+ROLL_SESSIONS_BEFORE_EXPIRY = 5
+
+N_GRID = [10, 20, 30, 40, 60, 80, 100, 120]
+PT_MULT, SL_MULT, H_VERT = 2.0, 2.0, 40
+SPAN_VOL = 100
+RANK_WIN, CORR_WIN = 756, 60
+CORR_MIN_FRAC = 0.75
+COST_MIN = 0.0002
+CS_WINDOW = 21
+CS_MIN_OBS = 12
+INTRADAY_STEPS = 13
+SPREAD_LOW, SPREAD_HIGH = 0.0010, 0.0040
+GAP_PROB = 0.06
+GAP_SIZE = 0.030
+MIN_BUCKET = 30
+K_FOLDS, PCT_EMBARGO = 5, 0.01
+N_GROUPS, K_TEST, P_MIN = 8, 2, 0.55
+STEP_SIZE, KELLY_FRAC = 0.10, 0.25
+S_PBO = 8
+BAND_WINDOW = 40
+SEED = 42
+N_SYNTH_LOG, N_SYNTH_ENE, T_SYNTH = 5, 3, 6000
+
+OUT = Path("results")
+OUT.mkdir(exist_ok=True)
+
+VOL_REGIME = {0: "low vol", 1: "mid vol", 2: "high vol"}
+CORR_REGIME = {0: "low corr", 1: "mid corr", 2: "high corr"}
+
+
+def _cache_fresh(path: Path, max_days: float) -> bool:
+    return path.exists() and (time.time() - path.stat().st_mtime) < max_days * 86400
+
+
+def _excel_engine() -> str | None:
+    return "calamine" if importlib.util.find_spec("python_calamine") else None
+
+
+def _ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def clean_ohlc(df: pd.DataFrame) -> pd.DataFrame:
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df = df[["High", "Low", "Close"]].astype(float).copy()
+    df.loc[df["Close"] <= 0, "Close"] = np.nan
+    bad = ((df["Low"] <= 0) | (df["High"] <= 0) | (df["High"] <= df["Low"])
+           | (df["Close"] > df["High"] * 1.0005)
+           | (df["Close"] < df["Low"] * 0.9995))
+    df.loc[bad.fillna(True), ["High", "Low"]] = np.nan
+    return df
+
+
+def fetch_yahoo_ohlc(symbol: str) -> pd.DataFrame:
+    if yf is None:
+        raise ImportError("yfinance is not installed: pip install yfinance")
+    DATA_DIR.mkdir(exist_ok=True)
+    path = DATA_DIR / f"yahoo_{symbol.replace('=', '_').replace('^', '')}.csv"
+    if not _cache_fresh(path, YAHOO_CACHE_DAYS):
+        err: Exception | None = None
+        for attempt in range(3):
+            try:
+                df = yf.Ticker(symbol).history(period="max", auto_adjust=False,
+                                               actions=False)
+                if df.empty:
+                    raise ValueError("empty response")
+                df.index = (pd.DatetimeIndex(df.index).tz_localize(None)
+                            .normalize())
+                df.index.name = "Date"
+                df[["Open", "High", "Low", "Close", "Volume"]].to_csv(path)
+                err = None
+                break
+            except Exception as exc:
+                err = exc
+                time.sleep(3 * (attempt + 1))
+        if err is not None:
+            if not path.exists():
+                raise RuntimeError(f"Yahoo returned no data: {err}")
+            print(f"  WARNING: {symbol} - using stale cache ({err})")
+    df = pd.read_csv(path, parse_dates=["Date"], index_col="Date")
+    return clean_ohlc(df)
+
+
+def _read_eia_xls(path: Path) -> pd.DataFrame:
+    df = pd.read_excel(path, sheet_name="Data 1", skiprows=2,
+                       engine=_excel_engine())
+    df = df.rename(columns={df.columns[0]: "Date"})
+    df["Date"] = pd.to_datetime(df["Date"])
+    return df.set_index("Date").sort_index()
+
+
+def fetch_eia_series(spec: str) -> pd.Series:
+    category, sid = spec.split("/")
+    DATA_DIR.mkdir(exist_ok=True)
+    path = DATA_DIR / f"eia_{sid}.xls"
+    if not _cache_fresh(path, EIA_CACHE_DAYS):
+        req = urllib.request.Request(EIA_URL.format(category=category, sid=sid),
+                                     headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=60,
+                                        context=_ssl_context()) as resp:
+                path.write_bytes(resp.read())
+        except Exception as exc:
+            if not path.exists():
+                raise
+            print(f"  WARNING: EIA {sid} - using stale cache ({exc})")
+    s = _read_eia_xls(path).select_dtypes("number").iloc[:, 0]
+    return s.dropna().astype(float).rename(sid)
+
+
+def _align_c1c2(c1: pd.Series, c2: pd.Series) -> tuple[pd.Series, pd.Series]:
+    both = pd.concat([c1, c2], axis=1, join="inner").dropna()
+    both = both[~both.index.duplicated(keep="last")].sort_index()
+    return both.iloc[:, 0].rename("C1"), both.iloc[:, 1].rename("C2")
+
+
+def load_eia(path: str) -> tuple[pd.Series, pd.Series]:
+    p = Path(path)
+    if p.suffix.lower() == ".csv":
+        df = pd.read_csv(p)
+        df = df.rename(columns={df.columns[0]: "Date"})
+        df["Date"] = pd.to_datetime(df["Date"])
+        df = df.set_index("Date").sort_index()
+    else:
+        df = _read_eia_xls(p)
+    num = df.select_dtypes("number")
+    if num.shape[1] < 2:
+        raise ValueError("Expected Contract 1 and Contract 2 columns (EIA).")
+    return _align_c1c2(num.iloc[:, 0], num.iloc[:, 1])
+
+
+def load_expiry_dates_csv(path: str, index: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    raw = pd.DatetimeIndex(pd.to_datetime(pd.read_csv(path).iloc[:, 0]))
+    pos = index.searchsorted(raw, side="right") - 1
+    return pd.DatetimeIndex(sorted(set(index[pos[pos >= 0]])))
+
+
+def expiry_dates_rule(index: pd.DatetimeIndex, rule: str) -> pd.DatetimeIndex:
+    out = []
+    for p in pd.period_range(index[0], index[-1], freq="M"):
+        if index[0] > p.start_time + pd.Timedelta(days=5):
+            continue
+        if rule == "CL":
+            ref = pd.Timestamp(p.year, p.month, 25)
+            k = 3 if ref in index else 4
+        elif rule in ("NG", "HO", "RB"):
+            ref = (p + 1).start_time
+            k = 3 if rule == "NG" else 1
+        else:
+            raise ValueError(f"unknown expiry rule: {rule}")
+        if index[-1] < ref:
+            continue
+        prior = index[(index < ref) & (index >= p.start_time)]
+        if len(prior) >= k:
+            out.append(prior[-k])
+    return pd.DatetimeIndex(out)
+
+
+def roll_dates_from_expiry(expiries: pd.DatetimeIndex,
+                           index: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    pos = index.searchsorted(expiries, side="right")
+    pos = pos[pos < len(index)]
+    return pd.DatetimeIndex(sorted(set(index[pos])))
+
+
+def front_early_roll(c1: pd.Series, c2: pd.Series, expiries: pd.DatetimeIndex,
+                     k: int = ROLL_SESSIONS_BEFORE_EXPIRY
+                     ) -> tuple[pd.Series, pd.DatetimeIndex]:
+    if not 0 <= k < 15:
+        raise ValueError("ROLL_SESSIONS_BEFORE_EXPIRY must be between 0 and 14")
+    idx = c1.index
+    pos_e = idx.get_indexer(expiries)
+    front = c1.copy()
+    rolls = []
+    for pe in pos_e[pos_e >= 0]:
+        pr = pe - k + 1
+        if pr < 1 or pr >= len(idx):
+            continue
+        if k > 0:
+            front.iloc[pr:pe + 1] = c2.iloc[pr:pe + 1].values
+        rolls.append(idx[pr])
+    return front.rename("front"), pd.DatetimeIndex(sorted(set(rolls)))
+
+
+def roll_jump_ratio(c1: pd.Series, adj: pd.Series,
+                    rolls: pd.DatetimeIndex) -> tuple[float, float]:
+    m = c1.index.isin(rolls)
+    r_raw, r_adj = c1.diff().abs(), adj.diff().abs()
+    return (float(r_raw[m].mean() / r_raw[~m].mean()),
+            float(r_adj[m].mean() / r_adj[~m].mean()))
+
+
+def synth_c1c2(T: int = 5000, seed: int = 7
+               ) -> tuple[pd.Series, pd.Series, pd.DatetimeIndex]:
+    rng = np.random.default_rng(seed)
+    s_state, mu = 1, np.empty(T)
+    for t in range(T):
+        if rng.random() > 0.995:
+            s_state = int(rng.integers(0, 3))
+        mu[t] = (s_state - 1) * 0.0008
+    S = np.exp(np.cumsum(mu + 0.011 * rng.standard_normal(T)) + np.log(70.0))
+    b, b_state = np.empty(T), 0
+    for t in range(T):
+        if t and rng.random() > 0.997:
+            b_state = 1 - b_state
+        b[t] = 0.22 if b_state == 0 else -0.15
+    dte = 21 - (np.arange(T) % 21)
+    idx = pd.bdate_range("2004-01-01", periods=T)
+    c1 = pd.Series(S * np.exp(b * dte / 252.0), index=idx, name="C1")
+    c2 = pd.Series(S * np.exp(b * (dte + 21) / 252.0), index=idx, name="C2")
+    roll_true = idx[np.where(np.diff(dte) > 0)[0] + 1]
+    return c1, c2, roll_true
+
+
+def detect_rolls_heuristic(c1: pd.Series, c2: pd.Series,
+                           min_spacing: int = 10) -> pd.DatetimeIndex:
+    prev1, prev2 = c1.shift(1), c2.shift(1)
+    score = (c1 - prev1).abs() - (c1 - prev2).abs()
+    cand = score[score > 0].dropna()
+    if cand.empty:
+        return pd.DatetimeIndex([])
+    best = cand.groupby([cand.index.year, cand.index.month]).idxmax()
+    rolls = pd.DatetimeIndex(sorted(best.values))
+    posmap = {t: i for i, t in enumerate(c1.index)}
+    keep, last = [], -(10**9)
+    for t in rolls:
+        if posmap[t] - last >= min_spacing:
+            keep.append(t)
+            last = posmap[t]
+    return pd.DatetimeIndex(keep)
+
+
+def build_panama(c1: pd.Series, c2: pd.Series, roll_dates: pd.DatetimeIndex
+                 ) -> tuple[pd.Series, pd.Series]:
+    gaps = (c2.shift(1) - c1.shift(1)).reindex(roll_dates).dropna()
+    adjust = pd.Series(0.0, index=c1.index)
+    for t, g in gaps.items():
+        adjust[c1.index < t] += g
+    return c1 + adjust, gaps
+
+
+def fig_roll_audit(c1, adj, rolls, gaps, path: Path,
+                   title_suffix: str = "") -> None:
+    fig, (a1, a2) = plt.subplots(2, 1, figsize=(11, 7),
+                                 gridspec_kw={"height_ratios": [2, 1]})
+    a1.plot(c1.index, c1.values, lw=0.8, color="#888",
+            label="raw front splice (with roll gaps)")
+    a1.plot(adj.index, adj.values, lw=0.9, color="#1a6",
+            label="Panama series (back-adjusted)")
+    for t in rolls:
+        a1.axvline(t, color="grey", alpha=0.10, lw=0.5)
+    if (adj <= 0).any():
+        a1.axhline(0, color="red", ls="--", lw=0.8)
+    a1.legend(loc="best")
+    a1.set_title("Roll audit: raw splice vs Panama series" + title_suffix)
+    rel = 100 * gaps / c1.reindex(gaps.index).abs()
+    a2.hist(rel.values, bins=40, edgecolor="k", alpha=0.7)
+    a2.axvline(0, color="k", lw=0.8)
+    a2.set_xlabel("roll gap [% of front price] | positive: contango, "
+                  "negative: backwardation")
+    a2.set_ylabel("number of rolls")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def get_daily_vol(lvl: pd.Series, span: int = SPAN_VOL) -> pd.Series:
+    return lvl.diff().ewm(span=span).std()
+
+
+def overnight_adjust(high: pd.Series, low: pd.Series,
+                     close: pd.Series) -> tuple[pd.Series, pd.Series]:
+    pc = close.shift(1)
+    gap_up = (low - pc).clip(lower=0.0)
+    gap_dn = (pc - high).clip(lower=0.0)
+    shift = gap_dn - gap_up
+    h = (high + shift).where(pc.notna(), high)
+    lo = (low + shift).where(pc.notna(), low)
+    return h, lo
+
+
+def corwin_schultz_spread(high: pd.Series, low: pd.Series,
+                          close: pd.Series | None = None,
+                          window: int = CS_WINDOW, overnight: bool = True,
+                          min_obs: int = CS_MIN_OBS) -> pd.Series:
+    if overnight and close is not None:
+        high, low = overnight_adjust(high, low, close)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        hl2 = np.log(high / low) ** 2
+        beta = hl2.rolling(2).sum()
+        gamma = np.log(high.rolling(2).max() / low.rolling(2).min()) ** 2
+        den = 3.0 - 2.0 * np.sqrt(2.0)
+        alpha = (np.sqrt(2.0 * beta) - np.sqrt(beta)) / den - np.sqrt(gamma / den)
+        s = 2.0 * (np.exp(alpha) - 1.0) / (1.0 + np.exp(alpha))
+    s = s.clip(lower=0.0)
+    valid = s.notna().rolling(window).sum()
+    out = s.rolling(window, min_periods=min_obs).mean()
+    return out.where(valid >= min_obs).shift(1)
+
+
+def tercile_vs_past(series: pd.Series, rank_win: int = RANK_WIN) -> pd.Series:
+    q33 = series.rolling(rank_win).quantile(1 / 3).shift(1)
+    q66 = series.rolling(rank_win).quantile(2 / 3).shift(1)
+    ter = pd.Series(np.select([series <= q33, series <= q66], [0, 1], default=2),
+                    index=series.index, dtype=float)
+    ter[q66.isna() | series.isna()] = np.nan
+    return ter
+
+
+def panel_returns(lvl: pd.DataFrame) -> pd.DataFrame:
+    return pd.DataFrame({c: lvl[c].dropna().diff() for c in lvl.columns}
+                        ).reindex(lvl.index)
+
+
+def avg_pairwise_corr(rets: pd.DataFrame, win: int = CORR_WIN,
+                      min_frac: float = CORR_MIN_FRAC) -> pd.Series:
+    def _mean_offdiag(m: pd.DataFrame) -> float:
+        v = m.values.astype(float)
+        k = v.shape[0]
+        off = v[~np.eye(k, dtype=bool)]
+        if np.isnan(off).mean() > 0.2:
+            return np.nan
+        return float(np.nanmean(off))
+
+    big = rets.rolling(win, min_periods=int(min_frac * win)).corr()
+    out = big.groupby(level=0).apply(_mean_offdiag)
+    out.index = pd.DatetimeIndex(out.index)
+    return out
+
+
+def panel_corr(panel: dict) -> pd.Series:
+    if "rho" not in panel:
+        panel["rho"] = avg_pairwise_corr(panel_returns(panel["lvl"]))
+    return panel["rho"]
+
+
+def corr_tercile(panel: dict) -> pd.Series:
+    if "corr_ter" not in panel:
+        panel["corr_ter"] = tercile_vs_past(panel_corr(panel))
+    return panel["corr_ter"]
+
+
+def prepare_panel_synth(n_log: int = N_SYNTH_LOG, n_ene: int = N_SYNTH_ENE,
+                        T: int = T_SYNTH, seed: int = SEED) -> dict:
+    rng = np.random.default_rng(seed)
+    vol_state = np.zeros(T, dtype=int)
+    for t in range(1, T):
+        p_stay = 0.985 if vol_state[t - 1] == 0 else 0.955
+        vol_state[t] = vol_state[t - 1] if rng.random() < p_stay else 1 - vol_state[t - 1]
+    sig = np.where(vol_state == 0, 0.007, 0.018)
+    beta = np.where(vol_state == 0, 0.45, 1.25)
+    spread = np.where(vol_state == 0, SPREAD_LOW, SPREAD_HIGH)
+    f_common = rng.standard_normal(T)
+    idx = pd.bdate_range("2002-01-01", periods=T)
+    m = INTRADAY_STEPS
+    frac = np.arange(1, m + 1) / m
+
+    def _spot_returns() -> np.ndarray:
+        s, mu = 1, np.empty(T)
+        for t in range(T):
+            if rng.random() > 0.995:
+                s = int(rng.integers(0, 3))
+            mu[t] = (s - 1) * 0.0009
+        eps = rng.standard_normal(T)
+        mix = (beta * f_common + eps) / np.sqrt(beta**2 + 1.0)
+        return mu + sig * mix
+
+    lvl, cost, basis, mode = {}, {}, {}, {}
+    hi_o, lo_o, cl_o, tspr = {}, {}, {}, {}
+    gap_flags = {}
+
+    for i in range(n_log):
+        name = f"market_{i+1}"
+        gap_mask = rng.random(T) < GAP_PROB
+        gap = gap_mask * rng.choice([-1.0, 1.0], T) * GAP_SIZE
+        gap[0] = 0.0
+        r_in = _spot_returns()
+        r_cc = r_in + gap
+        z = rng.standard_normal((T, m)) * (sig[:, None] / np.sqrt(m))
+        w = np.cumsum(z, axis=1)
+        bridge = w - frac[None, :] * w[:, -1:]
+        path = np.concatenate(
+            [np.zeros((T, 1)), frac[None, :] * r_in[:, None] + bridge], axis=1)
+        hi_rel, lo_rel = path.max(axis=1), path.min(axis=1)
+        lc = np.cumsum(r_cc) + np.log(100.0)
+        prev_close = np.concatenate([[np.log(100.0)], lc[:-1]])
+        log_open = prev_close + gap
+        h_mid = np.exp(log_open + hi_rel)
+        l_mid = np.exp(log_open + lo_rel)
+        lvl[name] = pd.Series(lc, index=idx)
+        cl_o[name] = pd.Series(np.exp(lc), index=idx)
+        hi_o[name] = pd.Series(h_mid * (1 + spread / 2), index=idx)
+        lo_o[name] = pd.Series(l_mid * (1 - spread / 2), index=idx)
+        tspr[name] = pd.Series(spread, index=idx)
+        gap_flags[name] = pd.Series(gap_mask, index=idx)
+        basis[name] = pd.Series(np.nan, index=idx)
+        mode[name] = "log"
+
+    for j in range(n_ene):
+        name = f"energy_{j+1}"
+        r = _spot_returns()
+        S = np.exp(np.cumsum(r) + np.log(70.0))
+        b = np.empty(T)
+        b_state = int(rng.integers(0, 2))
+        for t in range(T):
+            if t and rng.random() > 0.997:
+                b_state = 1 - b_state
+            b[t] = 0.22 if b_state == 0 else -0.15
+        dte = 21 - (np.arange(T) % 21)
+        c1 = pd.Series(S * np.exp(b * dte / 252.0), index=idx)
+        c2 = pd.Series(S * np.exp(b * (dte + 21) / 252.0), index=idx)
+        roll_true = idx[np.where(np.diff(dte) > 0)[0] + 1]
+        adj, _ = build_panama(c1, c2, roll_true)
+        lvl[name] = adj
+        basis[name] = (c2 - c1) / c1
+        mode[name] = "diff"
+        c1v = c1.values
+        rng_intra = np.abs(rng.standard_normal(T)) * sig * c1v * 0.7
+        h_e = (c1v + rng_intra) * (1 + spread / 2)
+        l_e = (c1v - rng_intra) * (1 - spread / 2)
+        hi_o[name] = pd.Series(h_e, index=idx)
+        lo_o[name] = pd.Series(l_e, index=idx)
+        cl_o[name] = c1.copy()
+        tspr[name] = pd.Series(spread, index=idx)
+        gap_flags[name] = pd.Series(False, index=idx)
+        cs_e = corwin_schultz_spread(hi_o[name], lo_o[name], cl_o[name])
+        cost[name] = (cs_e * c1).clip(lower=COST_MIN * c1)
+
+    hi_df, lo_df, cl_df = pd.DataFrame(hi_o), pd.DataFrame(lo_o), pd.DataFrame(cl_o)
+    log_cols = [c for c, t in mode.items() if t == "log"]
+    cs = pd.DataFrame({c: corwin_schultz_spread(hi_df[c], lo_df[c], cl_df[c])
+                       for c in log_cols}).clip(lower=COST_MIN)
+    for c in log_cols:
+        cost[c] = cs[c]
+
+    return {"lvl": pd.DataFrame(lvl), "cost": pd.DataFrame(cost),
+            "basis": pd.DataFrame(basis), "mode": mode,
+            "true_spread": pd.DataFrame(tspr),
+            "high": hi_df, "low": lo_df, "close_raw": cl_df,
+            "gap_flags": pd.DataFrame(gap_flags), "eia_raw": {}}
+
+
+def _add_diff_market(acc: dict, name: str, c1: pd.Series, c2: pd.Series,
+                     expiries: pd.DatetimeIndex, ohlc_sym: str | None,
+                     source: str) -> None:
+    front, rolls = front_early_roll(c1, c2, expiries)
+    adj, gaps = build_panama(front, c2, rolls)
+    acc["lvl"][name] = adj
+    acc["basis"][name] = (c2 - c1) / c1.abs()
+    acc["mode"][name] = "diff"
+    acc["eia_raw"][name] = {"c1": c1, "c2": c2, "expiries": expiries,
+                            "front": front, "rolls": rolls, "gaps": gaps}
+    floor = COST_MIN * front.abs()
+    desc = (f"{len(adj)} obs. {adj.index[0].date()}..{adj.index[-1].date()}, "
+            f"{len(rolls)} rolls ({ROLL_SESSIONS_BEFORE_EXPIRY} sessions "
+            "before expiry)")
+    if ohlc_sym:
+        dfo = fetch_yahoo_ohlc(ohlc_sym)
+        cs_e = corwin_schultz_spread(dfo["High"], dfo["Low"], dfo["Close"]
+                                     ).reindex(c1.index)
+        acc["cost"][name] = (cs_e * front.abs()).clip(lower=floor).fillna(floor)
+        coverage = float(cs_e.notna().mean())
+        print(f"  ok (diff/{source}+CS): {name}, {desc}; CS from {ohlc_sym} "
+              f"(coverage {coverage:.0%}, rest -> floor)")
+    else:
+        acc["cost"][name] = floor
+        print(f"  ok (diff/{source}): {name}, {desc}; cost=floor "
+              "(no front OHLC)")
+
+
+def prepare_panel_real() -> dict:
+    acc = {"lvl": {}, "cost": {}, "basis": {}, "mode": {}, "eia_raw": {}}
+    hi, lo, cl = {}, {}, {}
+
+    print("Yahoo Finance (yfinance):")
+    for name, sym in YAHOO_SYMBOLS.items():
+        try:
+            df = fetch_yahoo_ohlc(sym)
+            close = df["Close"].dropna()
+            acc["lvl"][name] = np.log(close)
+            hi[name], lo[name], cl[name] = df["High"], df["Low"], df["Close"]
+            acc["basis"][name] = pd.Series(np.nan, index=close.index)
+            acc["mode"][name] = "log"
+            cs = corwin_schultz_spread(df["High"], df["Low"], df["Close"])
+            coverage = float(cs.reindex(close.index).notna().mean())
+            acc["cost"][name] = (cs.clip(lower=COST_MIN).fillna(COST_MIN)
+                                 .reindex(close.index))
+            print(f"  ok (log): {name} ({sym}), {len(close)} obs. "
+                  f"{close.index[0].date()}..{close.index[-1].date()}; "
+                  f"CS coverage {coverage:.0%}")
+        except Exception as exc:
+            print(f"  SKIPPED {name} ({sym}): {exc}")
+
+    print("EIA (NYMEX Contract 1/2, roll dates from exchange rules):")
+    for name, spec in EIA_MARKETS.items():
+        try:
+            c1, c2 = _align_c1c2(fetch_eia_series(spec["c1"]),
+                                 fetch_eia_series(spec["c2"]))
+            expiries = expiry_dates_rule(c1.index, spec["rule"])
+            _add_diff_market(acc, name, c1, c2, expiries, spec.get("ohlc"), "EIA")
+        except Exception as exc:
+            print(f"  SKIPPED EIA {name}: {exc}")
+
+    for name, spec in EIA_FILES.items():
+        try:
+            data_file, expiry_file = spec[0], spec[1]
+            ohlc_sym = spec[2] if len(spec) > 2 else None
+            c1, c2 = load_eia(data_file)
+            expiries = load_expiry_dates_csv(expiry_file, c1.index)
+            _add_diff_market(acc, name, c1, c2, expiries, ohlc_sym, "EIA file")
+        except Exception as exc:
+            print(f"  SKIPPED EIA file {name}: {exc}")
+
+    if not acc["lvl"]:
+        raise SystemExit("No market could be loaded.")
+    if not any(t == "diff" for t in acc["mode"].values()):
+        print("WARNING: no EIA markets -> carry feature inactive; "
+              "the term-structure thesis will NOT be tested.")
+
+    lvl = pd.DataFrame(acc["lvl"]).dropna(how="all")
+    if COMMON_WINDOW:
+        start = max(s.first_valid_index() for s in acc["lvl"].values())
+        end = min(s.last_valid_index() for s in acc["lvl"].values())
+        lvl = lvl.loc[start:end]
+        print(f"Common panel window: {start.date()} .. {end.date()} "
+              f"(COMMON_WINDOW=True; limited by the shortest series)")
+    idx = lvl.index
+    return {"lvl": lvl,
+            "cost": pd.DataFrame(acc["cost"]).reindex(idx),
+            "basis": pd.DataFrame(acc["basis"]).reindex(idx),
+            "mode": acc["mode"], "true_spread": None,
+            "high": pd.DataFrame(hi).reindex(idx),
+            "low": pd.DataFrame(lo).reindex(idx),
+            "close_raw": pd.DataFrame(cl).reindex(idx),
+            "gap_flags": None, "eia_raw": acc["eia_raw"]}
+
+
+def donchian_events(close: pd.Series, n: int) -> pd.DataFrame:
+    hi = close.rolling(n).max().shift(1)
+    lo = close.rolling(n).min().shift(1)
+    up, dn = close > hi, close < lo
+    fresh_up = up & ~up.shift(1, fill_value=False)
+    fresh_dn = dn & ~dn.shift(1, fill_value=False)
+    return pd.concat([
+        pd.DataFrame({"side": 1}, index=close.index[fresh_up]),
+        pd.DataFrame({"side": -1}, index=close.index[fresh_dn]),
+    ]).sort_index()
+
+
+def apply_triple_barrier(lvl: pd.Series, signals: pd.DataFrame,
+                         trgt: pd.Series, pt: float = PT_MULT,
+                         sl: float = SL_MULT, h: int = H_VERT) -> pd.DataFrame:
+    idx, vals, n = lvl.index, lvl.values, len(lvl)
+    pos = {t: i for i, t in enumerate(idx)}
+    rows = []
+    for t0, row in signals.iterrows():
+        i0 = pos[t0]
+        if i0 + 1 >= n:
+            continue
+        tr = trgt.iloc[i0]
+        if not np.isfinite(tr) or tr <= 0:
+            continue
+        side = int(row["side"])
+        i_end = min(i0 + h, n - 1)
+        path = side * (vals[i0 + 1:i_end + 1] - vals[i0])
+        up_hit = np.nonzero(path >= pt * tr)[0]
+        dn_hit = np.nonzero(path <= -sl * tr)[0]
+        i_up = up_hit[0] if len(up_hit) else np.inf
+        i_dn = dn_hit[0] if len(dn_hit) else np.inf
+        if i_up == np.inf and i_dn == np.inf:
+            if i_end < i0 + h:
+                continue
+            j, barrier = h - 1, "V"
+        elif i_up <= i_dn:
+            j, barrier = int(i_up), "PT"
+        else:
+            j, barrier = int(i_dn), "SL"
+        rows.append({"t0": t0, "t1": idx[i0 + 1 + j], "side": side,
+                     "trgt": tr, "ret": float(path[j]), "barrier": barrier,
+                     "dur": j + 1})
+    return pd.DataFrame(rows)
+
+
+def concurrency(index: pd.DatetimeIndex, ev: pd.DataFrame) -> pd.Series:
+    pos = {t: i for i, t in enumerate(index)}
+    c = np.zeros(len(index))
+    for _, r in ev.iterrows():
+        c[pos[r["t0"]]:pos[r["t1"]] + 1] += 1
+    return pd.Series(c, index=index)
+
+
+def avg_uniqueness(index: pd.DatetimeIndex, ev: pd.DataFrame) -> pd.Series:
+    cv = concurrency(index, ev).values
+    pos = {t: i for i, t in enumerate(index)}
+    w = np.empty(len(ev))
+    for k, (_, r) in enumerate(ev.iterrows()):
+        seg = cv[pos[r["t0"]]:pos[r["t1"]] + 1]
+        w[k] = float(np.mean(1.0 / seg))
+    return pd.Series(w, index=ev.index)
+
+
+def sample_weight_return_attribution(lvl: pd.Series, ev: pd.DataFrame
+                                     ) -> pd.Series:
+    ret = lvl.diff()
+    c = concurrency(lvl.index, ev)
+    w = np.empty(len(ev))
+    for k, (_, r) in enumerate(ev.iterrows()):
+        seg = ret.loc[r["t0"]:r["t1"]] / c.loc[r["t0"]:r["t1"]]
+        w[k] = abs(float(seg.sum()))
+    w = pd.Series(w, index=ev.index)
+    return w * len(w) / w.sum()
+
+
+def wilson_ci(k: float, n: float, z: float = 1.96) -> tuple[float, float]:
+    if not np.isfinite(n) or n <= 0:
+        return (np.nan, np.nan)
+    p = k / n
+    denom = 1 + z**2 / n
+    centre = (p + z**2 / (2 * n)) / denom
+    half = z * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / denom
+    return (centre - half, centre + half)
+
+
+def bucket_table_w(ev: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
+    def _agg(g: pd.DataFrame) -> pd.Series:
+        w, y, r = g["weight"].values, g["success"].values, g["net_ret"].values
+        sw = w.sum()
+        n_eff = sw**2 / (w**2).sum()
+        p_w = float((w * y).sum() / sw)
+        lo, hi = wilson_ci(p_w * n_eff, n_eff)
+        wins = r > 0
+        return pd.Series({
+            "N": len(g), "N_eff": n_eff, "P_success_w": p_w,
+            "CI_low": lo, "CI_high": hi,
+            "avg_win": (w[wins] * r[wins]).sum() / w[wins].sum()
+            if wins.any() else np.nan,
+            "avg_loss": (w[~wins] * r[~wins]).sum() / w[~wins].sum()
+            if (~wins).any() else np.nan,
+            "expectancy_w": float((w * r).sum() / sw),
+        })
+    return ev.groupby(keys).apply(_agg, include_groups=False).reset_index()
+
+
+def _carry(basis_t0: float, side: int) -> str:
+    if not np.isfinite(basis_t0):
+        return "none"
+    contango = basis_t0 >= 0
+    if (side > 0 and not contango) or (side < 0 and contango):
+        return "aligned"
+    return "opposed"
+
+
+def _attach_features(ev: pd.DataFrame, mkt: str, vol_ter: pd.Series,
+                     corr_ter: pd.Series, cost: pd.Series,
+                     basis: pd.Series) -> pd.DataFrame:
+    ev = ev.copy()
+    ev["market"] = mkt
+    ev["vol_ter"] = vol_ter.reindex(ev["t0"]).values
+    ev["corr_ter"] = corr_ter.reindex(ev["t0"]).values
+    ev["cost"] = cost.reindex(ev["t0"]).values
+    b0 = basis.reindex(ev["t0"]).values
+    ev["basis0"] = b0
+    ev["basis_state"] = np.where(np.isnan(b0), "none",
+                                 np.where(b0 >= 0, "contango", "backwardation"))
+    ev["carry"] = [_carry(b, s) for b, s in zip(b0, ev["side"])]
+    return ev
+
+
+def _finalize(rows: list[pd.DataFrame]) -> pd.DataFrame:
+    out = pd.concat(rows, ignore_index=True).dropna(
+        subset=["vol_ter", "corr_ter", "cost"])
+    out[["vol_ter", "corr_ter"]] = out[["vol_ter", "corr_ter"]].astype(int)
+    out["net_ret"] = (out["ret"] - out["cost"]) / out["trgt"]
+    out["success"] = (out["net_ret"] > 0).astype(int)
+    return out
+
+
+def build_events(panel: dict) -> pd.DataFrame:
+    lvl, cost, basis = panel["lvl"], panel["cost"], panel["basis"]
+    corr_ter_all = corr_tercile(panel)
+    rows = []
+    for mkt in lvl.columns:
+        s = lvl[mkt].dropna()
+        trgt = get_daily_vol(s)
+        vol_ter = tercile_vs_past(trgt)
+        for n in N_GRID:
+            sig = donchian_events(s, n)
+            if sig.empty:
+                continue
+            ev = apply_triple_barrier(s, sig, trgt)
+            if ev.empty:
+                continue
+            ev["weight"] = avg_uniqueness(s.index, ev).values
+            ev["window"] = n
+            ev = _attach_features(ev, mkt, vol_ter, corr_ter_all,
+                                  cost[mkt], basis[mkt])
+            rows.append(ev)
+    return _finalize(rows)
+
+
+def sequential_events(panel: dict, n: int = BAND_WINDOW) -> pd.DataFrame:
+    lvl, cost, basis = panel["lvl"], panel["cost"], panel["basis"]
+    corr_ter_all = corr_tercile(panel)
+    rows = []
+    for mkt in lvl.columns:
+        s = lvl[mkt].dropna()
+        trgt = get_daily_vol(s)
+        vol_ter = tercile_vs_past(trgt)
+        ev = apply_triple_barrier(s, donchian_events(s, n), trgt)
+        if ev.empty:
+            continue
+        keep, busy = [], pd.Timestamp.min
+        for _, r in ev.iterrows():
+            if r["t0"] > busy:
+                keep.append(r)
+                busy = r["t1"]
+        ev = pd.DataFrame(keep).reset_index(drop=True)
+        ev["weight"] = avg_uniqueness(s.index, ev).values
+        ev = _attach_features(ev, mkt, vol_ter, corr_ter_all,
+                              cost[mkt], basis[mkt])
+        rows.append(ev)
+    return _finalize(rows)
+
+
+def purge_mask(ev: pd.DataFrame, t_start, t_end, emb_end) -> pd.Series:
+    c1 = (ev["t0"] >= t_start) & (ev["t0"] <= t_end)
+    c2 = (ev["t1"] >= t_start) & (ev["t1"] <= t_end)
+    c3 = (ev["t0"] <= t_start) & (ev["t1"] >= t_end)
+    emb = (ev["t0"] > t_end) & (ev["t0"] <= emb_end)
+    return c1 | c2 | c3 | emb
+
+
+def _logit(p: float, eps: float = 1e-6) -> float:
+    p = min(max(p, eps), 1.0 - eps)
+    return math.log(p / (1.0 - p))
+
+
+def fit_platt_weighted(logit_x: np.ndarray, y: np.ndarray, w: np.ndarray,
+                       iters: int = 200, lr: float = 0.3) -> tuple[float, float]:
+    a, b = 1.0, 0.0
+    sw = w.sum()
+    if sw <= 0 or len(np.unique(y)) < 2:
+        return a, b
+    wn = w / sw * len(w)
+    for _ in range(iters):
+        p = 1.0 / (1.0 + np.exp(-(a * logit_x + b)))
+        g = p - y
+        ga = float(np.sum(wn * g * logit_x)) / len(w)
+        gb = float(np.sum(wn * g)) / len(w)
+        a -= lr * ga
+        b -= lr * gb
+    return a, b
+
+
+def apply_platt(p_hat: float, ab: tuple[float, float]) -> float:
+    a, b = ab
+    return 1.0 / (1.0 + math.exp(-(a * _logit(p_hat) + b)))
+
+
+def fit_bucket_maps(train: pd.DataFrame):
+    def stats(g: pd.DataFrame):
+        w, y, r = g["weight"].values, g["success"].values, g["net_ret"].values
+        sw = w.sum()
+        neff = sw**2 / (w**2).sum()
+        p = float((w * y).sum() / sw)
+        lo, _ = wilson_ci(p * neff, neff)
+        wins = r > 0
+        if wins.any() and (~wins).any():
+            b = ((w[wins] * r[wins]).sum() / w[wins].sum()) \
+                / abs((w[~wins] * r[~wins]).sum() / w[~wins].sum())
+        else:
+            b = np.nan
+        return p, float(lo), float(b), float(neff)
+
+    d3 = {k: stats(g) for k, g in train.groupby(["vol_ter", "corr_ter", "carry"])}
+    d2 = {k: stats(g) for k, g in train.groupby(["vol_ter", "carry"])}
+    d1 = {k: stats(g) for k, g in train.groupby("vol_ter")}
+    dg = stats(train)
+
+    def _bucket_p(row) -> float:
+        for key, d in (((row["vol_ter"], row["corr_ter"], row["carry"]), d3),
+                       ((row["vol_ter"], row["carry"]), d2)):
+            if key in d and d[key][3] >= MIN_BUCKET:
+                return d[key][0]
+        return d1.get(row["vol_ter"], dg)[0]
+
+    phat_tr = train.apply(_bucket_p, axis=1).values
+    ab = fit_platt_weighted(np.array([_logit(p) for p in phat_tr]),
+                            train["success"].values.astype(float),
+                            train["weight"].values)
+
+    def f(vt: int, ct: int, carry: str) -> tuple[float, float, float, float]:
+        for key, d in (((vt, ct, carry), d3), ((vt, carry), d2)):
+            if key in d and d[key][3] >= MIN_BUCKET:
+                s = d[key]
+                return s[0], s[1], s[2], apply_platt(s[0], ab)
+        s = d1.get(vt, dg)
+        return s[0], s[1], s[2], apply_platt(s[0], ab)
+    return f
+
+
+def oos_p_series(panel: dict, ev: pd.DataFrame, mkt: str,
+                 n_show: int = BAND_WINDOW, k_folds: int = K_FOLDS,
+                 pct_emb: float = PCT_EMBARGO) -> tuple[pd.Series, pd.Series]:
+    lvl = panel["lvl"]
+    s = lvl[mkt].dropna()
+    idx = s.index
+    T = len(idx)
+    h = int(pct_emb * T)
+    vt = tercile_vs_past(get_daily_vol(s))
+    ct = corr_tercile(panel).reindex(idx)
+    feats = pd.DataFrame({"vt": vt, "ct": ct}).dropna().astype(int)
+    ev_n = ev[ev["window"] == n_show]
+    P = pd.Series(np.nan, index=idx)
+    Pc = pd.Series(np.nan, index=idx)
+    for block in np.array_split(np.arange(T), k_folds):
+        t_start, t_end = idx[block[0]], idx[block[-1]]
+        emb_end = idx[min(block[-1] + h, T - 1)]
+        train = ev_n[~purge_mask(ev_n, t_start, t_end, emb_end)]
+        if train.empty:
+            continue
+        maps = fit_bucket_maps(train)
+        f = feats.loc[(feats.index >= t_start) & (feats.index <= t_end)]
+        if f.empty:
+            continue
+        res = f.apply(lambda r: maps(r["vt"], r["ct"], "none"), axis=1)
+        P.loc[f.index] = res.map(lambda t: t[0])
+        Pc.loc[f.index] = res.map(lambda t: t[3])
+    return P, Pc
+
+
+def _log_loss_w(y: np.ndarray, p: np.ndarray, w: np.ndarray,
+                eps: float = 1e-15) -> float:
+    p = np.clip(p, eps, 1 - eps)
+    return float(-np.sum(w * (y * np.log(p) + (1 - y) * np.log(1 - p))) / w.sum())
+
+
+def _brier_w(y: np.ndarray, p: np.ndarray, w: np.ndarray) -> float:
+    return float(np.sum(w * (p - y) ** 2) / w.sum())
+
+
+def calibration_oos(panel: dict, ev: pd.DataFrame, out_dir: Path,
+                    n_show: int = BAND_WINDOW, k_folds: int = K_FOLDS,
+                    pct_emb: float = PCT_EMBARGO) -> None:
+    ev_n = ev[ev["window"] == n_show].copy()
+    t0 = ev_n["t0"].values
+    order = np.argsort(t0)
+    ev_s = ev_n.iloc[order].reset_index(drop=True)
+    T = len(ev_s)
+    if T < 5 * k_folds:
+        print("\n[CALIBRATION] too few events for OOS validation - skipping.")
+        return
+    h = int(pct_emb * len(panel["lvl"]))
+
+    ys, p_raw_l, p_cal_l, wts = [], [], [], []
+    for block in np.array_split(np.arange(T), k_folds):
+        te_ev = ev_s.iloc[block]
+        t_start, t_end = te_ev["t0"].min(), te_ev["t0"].max()
+        emb_end = t_end + pd.Timedelta(days=int(h * 1.6))
+        train = ev_s[~purge_mask(ev_s, t_start, t_end, emb_end)]
+        if train.empty or len(np.unique(train["success"])) < 2:
+            continue
+        maps = fit_bucket_maps(train)
+        res = te_ev.apply(lambda r: maps(
+            int(r["vol_ter"]), int(r["corr_ter"]), r["carry"]), axis=1)
+        p_raw_l.extend(res.map(lambda t: t[0]))
+        p_cal_l.extend(res.map(lambda t: t[3]))
+        ys.extend(te_ev["success"].values)
+        wts.extend(te_ev["weight"].values)
+
+    y = np.array(ys)
+    p_raw, p_cal, w = np.array(p_raw_l), np.array(p_cal_l), np.array(wts)
+    if len(y) < 10:
+        print("\n[CALIBRATION] too few OOS pairs - skipping.")
+        return
+    ll_raw, ll_cal = _log_loss_w(y, p_raw, w), _log_loss_w(y, p_cal, w)
+    br_raw, br_cal = _brier_w(y, p_raw, w), _brier_w(y, p_cal, w)
+    print("\n--- [CALIBRATION] OOS validation (Purged K-Fold + embargo) ---")
+    print(f"log-loss (AFML 9.4): raw {ll_raw:.4f} -> calibrated "
+          f"{ll_cal:.4f}  ({'improved' if ll_cal < ll_raw else 'no improvement'})")
+    print(f"Brier:               raw {br_raw:.4f} -> calibrated "
+          f"{br_cal:.4f}")
+    print("(calibration is an ENGINEERING CHOICE - AFML does not cover "
+          "calibration;\n log-loss penalizes confident mistakes: AFML 9.4)")
+
+    def _reliab(p):
+        edges = np.linspace(0, 1, 11)
+        bx, by = [], []
+        for i in range(10):
+            m = (p >= edges[i]) & (p < edges[i + 1] if i < 9 else p <= 1.0)
+            if m.sum() and w[m].sum() > 0:
+                bx.append(np.sum(w[m] * p[m]) / w[m].sum())
+                by.append(np.sum(w[m] * y[m]) / w[m].sum())
+        return bx, by
+
+    fig, ax = plt.subplots(figsize=(6.5, 6.5))
+    ax.plot([0, 1], [0, 1], "k--", lw=1, label="perfect calibration")
+    bx, by = _reliab(p_raw)
+    ax.plot(bx, by, "o-", color="#c33", label=f"raw (LL={ll_raw:.3f})")
+    bx, by = _reliab(p_cal)
+    ax.plot(bx, by, "s-", color="#1a6", label=f"weighted Platt (LL={ll_cal:.3f})")
+    ax.set_xlabel("predicted p (OOS)")
+    ax.set_ylabel("observed success frequency (weighted)")
+    ax.set_title("Reliability diagram: calibration of p (OOS)\n"
+                 "points below the diagonal = overconfident model")
+    ax.legend(loc="upper left", fontsize=8)
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    fig.tight_layout()
+    fig.savefig(out_dir / "fig8_calibration.png", dpi=150)
+    plt.close(fig)
+
+
+def _phi(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def bet_size_cdf(p_hat: float) -> float:
+    if not np.isfinite(p_hat) or p_hat <= 0.5:
+        return 0.0
+    p = min(p_hat, 1.0 - 1e-9)
+    z = (p - 0.5) / math.sqrt(p * (1.0 - p))
+    return 2.0 * _phi(z) - 1.0
+
+
+def bet_size_kelly(p_lo: float, b: float, frac: float = KELLY_FRAC) -> float:
+    if not (np.isfinite(p_lo) and np.isfinite(b)) or b <= 0:
+        return 0.0
+    return float(np.clip(frac * (p_lo - (1.0 - p_lo) / b), 0.0, 1.0))
+
+
+def discrete_signal(m: float, step: float = STEP_SIZE) -> float:
+    return float(np.clip(round(m / step) * step, 0.0, 1.0))
+
+
+def _daily_flows(lvl: pd.DataFrame, ev: pd.DataFrame) -> pd.DataFrame:
+    idx = lvl.index
+    pos = {t: i for i, t in enumerate(idx)}
+    col = {c: j for j, c in enumerate(lvl.columns)}
+    D = panel_returns(lvl).fillna(0.0).values
+    F = np.zeros_like(D)
+    has_size = "size" in ev.columns
+    for r in ev.itertuples(index=False):
+        size = float(r.size) if has_size else 1.0
+        if size == 0.0:
+            continue
+        i0, i1, j = pos[r.t0], pos[r.t1], col[r.market]
+        F[i0 + 1:i1 + 1, j] += D[i0 + 1:i1 + 1, j] * (size * r.side / r.trgt)
+        F[i0 + 1, j] -= size * r.cost / r.trgt
+    return pd.DataFrame(F, index=idx, columns=lvl.columns)
+
+
+def cpcv_sharpe_paths(panel: dict, strat_ev: pd.DataFrame,
+                      N: int = N_GROUPS, k: int = K_TEST,
+                      pct_emb: float = PCT_EMBARGO, p_min: float = P_MIN
+                      ) -> tuple[pd.DataFrame, np.ndarray]:
+    lvl = panel["lvl"]
+    idx = lvl.index
+    T = len(idx)
+    h = int(pct_emb * T)
+    blocks = np.array_split(np.arange(T), N)
+    bounds = [(idx[b[0]], idx[b[-1]], b[0], b[-1]) for b in blocks]
+    phi = int(round(k / N * math.comb(N, N - k)))
+    counter: dict[int, int] = defaultdict(int)
+    store: dict[int, dict[int, tuple]] = {p: {} for p in range(phi)}
+    msum, mn = np.zeros(4), 0
+
+    for (ga, gb) in itertools.combinations(range(N), k):
+        m = pd.Series(False, index=strat_ev.index)
+        for g in (ga, gb):
+            ts, te, _, i_end = bounds[g]
+            emb_end = idx[min(i_end + h, T - 1)]
+            m |= purge_mask(strat_ev, ts, te, emb_end)
+        train = strat_ev[~m]
+        if train.empty:
+            continue
+        maps = fit_bucket_maps(train)
+
+        for g in (ga, gb):
+            ts, te, i_start, i_end = bounds[g]
+            in_blk = strat_ev[(strat_ev["t0"] >= ts) & (strat_ev["t1"] <= te)]
+            blk_idx = idx[i_start:i_end + 1]
+            zero = pd.Series(0.0, index=blk_idx)
+            if in_blk.empty:
+                flows4 = (zero, zero, zero, zero)
+            else:
+                pmb = in_blk.apply(lambda r: maps(
+                    int(r["vol_ter"]), int(r["corr_ter"]), r["carry"]), axis=1)
+                p_hat = pmb.map(lambda t: t[0])
+                p_cal = pmb.map(lambda t: t[3])
+                m_filter = (p_hat >= p_min).astype(float)
+                m_cdf = p_cal.map(lambda p: discrete_signal(bet_size_cdf(p)))
+                m_kelly = pmb.map(lambda t: discrete_signal(
+                    bet_size_kelly(t[1], t[2])))
+
+                def _blk(sizes: pd.Series) -> pd.Series:
+                    e = in_blk.assign(size=sizes.values)
+                    return (_daily_flows(lvl, e).loc[blk_idx].sum(axis=1)
+                            / lvl.shape[1])
+                flows4 = (_blk(pd.Series(1.0, index=in_blk.index)),
+                          _blk(m_filter), _blk(m_cdf), _blk(m_kelly))
+                msum += np.array([len(in_blk), m_filter.sum(),
+                                  m_cdf.sum(), m_kelly.sum()])
+                mn += len(in_blk)
+            path = counter[g]
+            counter[g] += 1
+            store[path][g] = flows4
+
+    def sharpe(x: pd.Series) -> float:
+        s = float(x.std())
+        return float(x.mean() / s * np.sqrt(252)) if s > 0 else np.nan
+
+    names = ("SR_base", "SR_filter", "SR_cdf", "SR_kelly")
+    rows = []
+    for p in range(phi):
+        if len(store[p]) < N:
+            continue
+        row = {"path": p}
+        for v, name in enumerate(names):
+            r = pd.concat([store[p][g][v] for g in range(N)]).sort_index()
+            row[name] = sharpe(r)
+        rows.append(row)
+    m_mean = msum / mn if mn else np.full(4, np.nan)
+    return pd.DataFrame(rows), m_mean
+
+
+def pbo_cscv(panel: dict, out_dir: Path) -> tuple[np.ndarray, float]:
+    lvl = panel["lvl"]
+    cols = {}
+    for n in N_GRID:
+        ev = sequential_events(panel, n=n)
+        cols[f"window{n}"] = (_daily_flows(lvl, ev).sum(axis=1) / lvl.shape[1])
+    M = pd.DataFrame(cols)
+    blocks = np.array_split(np.arange(len(M)), S_PBO)
+    keep = [b[H_VERT:] for b in blocks]
+
+    def sr(x: pd.Series) -> float:
+        s = float(x.std())
+        return float(x.mean() / s * np.sqrt(252)) if s > 0 else np.nan
+
+    lam, winners, skipped = [], [], 0
+    for comb in itertools.combinations(range(S_PBO), S_PBO // 2):
+        is_rows = np.concatenate([keep[b] for b in comb])
+        oos_rows = np.concatenate(
+            [keep[b] for b in range(S_PBO) if b not in comb])
+        sr_is = M.iloc[is_rows].apply(sr)
+        sr_oos = M.iloc[oos_rows].apply(sr)
+        if sr_is.isna().any() or sr_oos.isna().any():
+            skipped += 1
+            continue
+        n_star = sr_is.idxmax()
+        omega = float(sr_oos.rank(method="average")[n_star]) / (len(sr_oos) + 1)
+        lam.append(math.log(omega / (1.0 - omega)))
+        winners.append(n_star)
+    lam = np.array(lam)
+    if not len(lam):
+        print("\n[PBO] no valid splits - skipping.")
+        return lam, np.nan
+    pbo = float((lam <= 0).mean())
+
+    print(f"\n--- [PBO] CSCV: S={S_PBO} -> "
+          f"{math.comb(S_PBO, S_PBO // 2)} splits (skipped {skipped}) ---")
+    print(f"PBO = P(lambda <= 0) = {pbo:.1%}; median lambda = "
+          f"{np.median(lam):+.3f}; range [{lam.min():+.2f}, {lam.max():+.2f}]")
+    top = pd.Series(winners).value_counts()
+    print(f"most frequent IS winner: {top.index[0]} "
+          f"({top.iloc[0]}/{len(winners)}); N={len(N_GRID)} -> lambda "
+          f"bounded to +/-{math.log(len(N_GRID)):.2f}")
+
+    entry = pd.DataFrame([{
+        "time": pd.Timestamp.now().isoformat(timespec="seconds"),
+        "synthetic": USE_SYNTHETIC, "n_trials": len(N_GRID), "S": S_PBO,
+        "splits": len(lam), "PBO": round(pbo, 4),
+        "median_lambda": round(float(np.median(lam)), 4),
+        "is_winner": top.index[0],
+    }])
+    log_path = out_dir / "pbo_log.csv"
+    entry.to_csv(log_path, mode="a", header=not log_path.exists(), index=False)
+
+    fig, ax = plt.subplots(figsize=(8, 4.8))
+    ax.hist(lam, bins=15, edgecolor="k", alpha=0.75, color="#16c")
+    ax.axvline(0, color="k", lw=1.0)
+    ax.axvspan(min(lam.min(), -0.1), 0, color="red", alpha=0.12)
+    ax.set_xlabel("lambda = ln(omega/(1-omega))  |  red zone: "
+                  "IS winner below the OOS median")
+    ax.set_ylabel("number of splits")
+    ax.set_title(f"PBO via CSCV (AFML 11.6): P(lambda<=0) = {pbo:.1%}")
+    fig.tight_layout()
+    fig.savefig(out_dir / "fig6_pbo_cscv.png", dpi=150)
+    plt.close(fig)
+    return lam, pbo
+
+
+def operational_time_budget(panel: dict) -> pd.DataFrame:
+    lvl = panel["lvl"]
+    share_n = {0: 0.0, 1: 0.0, 2: 0.0}
+    share_v = {0: 0.0, 1: 0.0, 2: 0.0}
+    days_raw = {0: 0, 1: 0, 2: 0}
+    m_cnt = 0
+    for mkt in lvl.columns:
+        s = lvl[mkt].dropna()
+        trgt = get_daily_vol(s)
+        ter = tercile_vs_past(trgt)
+        df = pd.DataFrame({"ter": ter, "v": trgt ** 2}).dropna()
+        if df.empty:
+            continue
+        m_cnt += 1
+        tot_n, tot_v = float(len(df)), float(df["v"].sum())
+        for t in (0, 1, 2):
+            m = df["ter"] == t
+            share_n[t] += float(m.sum()) / tot_n
+            share_v[t] += float(df.loc[m, "v"].sum()) / tot_v
+            days_raw[t] += int(m.sum())
+    rows = []
+    for t in (0, 1, 2):
+        u_i = share_n[t] / m_cnt
+        w_i = share_v[t] / m_cnt
+        rows.append({"regime": VOL_REGIME[t], "days": days_raw[t],
+                     "calendar_share": u_i, "operational_share": w_i,
+                     "dilation": w_i / u_i if u_i > 0 else np.nan})
+    return pd.DataFrame(rows)
+
+
+def portfolio_clock_decomposition(panel: dict, eps: float = 1e-6
+                                  ) -> pd.DataFrame:
+    lvl = panel["lvl"]
+    N = lvl.shape[1]
+    rho = panel_corr(panel)
+    ct = corr_tercile(panel)
+    cov_part = (N - 1) * rho
+    dO = (1.0 + cov_part).clip(lower=eps)
+    df = pd.DataFrame({"ct": ct, "dO": dO, "cov": cov_part}).dropna()
+    df["ct"] = df["ct"].astype(int)
+    tot_dO, tot_days = float(df["dO"].sum()), float(len(df))
+    rows = []
+    for t in (0, 1, 2):
+        g = df[df["ct"] == t]
+        if g.empty:
+            continue
+        W_r = float(g["dO"].sum()) / tot_dO
+        u_r = len(g) / tot_days
+        s_r = float(g["cov"].clip(lower=0).sum()) / float(g["dO"].sum())
+        rho_mean = float(g["cov"].mean() / (N - 1))
+        denom = 1.0 + (N - 1) * rho_mean
+        s_theory = (N - 1) * rho_mean / denom if denom > 0 else np.nan
+        rows.append({"regime": CORR_REGIME[t], "days": len(g),
+                     "calendar_share": u_r, "operational_share": W_r,
+                     "dilation": W_r / u_r,
+                     "covariance_share": s_r,
+                     "covariance_share_theory": s_theory,
+                     "mean_corr": rho_mean})
+    return pd.DataFrame(rows)
+
+
+def fig_heatmap(tab: pd.DataFrame, path: Path) -> None:
+    piv_p = tab.pivot(index="window", columns="vol_ter", values="P_success_w")
+    piv_n = tab.pivot(index="window", columns="vol_ter", values="N_eff")
+    fig, ax = plt.subplots(figsize=(7.5, 5.5))
+    norm = colors.TwoSlopeNorm(vmin=0.25, vcenter=0.5, vmax=0.75)
+    im = ax.imshow(piv_p.values, cmap="RdYlGn", norm=norm, aspect="auto")
+    ax.set_xticks(range(piv_p.shape[1]),
+                  [VOL_REGIME.get(int(c), str(c)) for c in piv_p.columns])
+    ax.set_yticks(range(piv_p.shape[0]), piv_p.index.astype(int))
+    ax.set_xlabel("volatility regime (tercile vs own history)")
+    ax.set_ylabel("Donchian channel window [days]")
+    ax.set_title("P(success | window, regime) - uniqueness-weighted (AFML 4.4)\n"
+                 f"triple barrier {PT_MULT}/{SL_MULT} x trgt, vertical {H_VERT}")
+    for i in range(piv_p.shape[0]):
+        for j in range(piv_p.shape[1]):
+            p, ne = piv_p.values[i, j], piv_n.values[i, j]
+            if np.isfinite(p):
+                ax.text(j, i, f"{p:.2f}\n(Neff={ne:.0f})",
+                        ha="center", va="center", fontsize=8)
+    fig.colorbar(im, ax=ax, label="P(net result > 0), weighted")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def fig_violin(ev: pd.DataFrame, path: Path) -> None:
+    groups = [ev.loc[ev["vol_ter"] == t, "net_ret"].values for t in (0, 1, 2)]
+    fig, ax = plt.subplots(figsize=(7.5, 5))
+    parts = ax.violinplot(groups, showmedians=True, widths=0.8)
+    for pc in parts["bodies"]:
+        pc.set_alpha(0.6)
+    ax.axhline(0, color="k", lw=0.8, ls="--")
+    ax.set_xticks([1, 2, 3], [VOL_REGIME[t] for t in (0, 1, 2)])
+    ax.set_ylabel("net result at first barrier [x trgt]")
+    ax.set_title("Payoff distribution (triple barrier) by volatility regime")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def fig_band(panel: dict, ev: pd.DataFrame, path: Path,
+             mkt: str | None = None, n_show: int = BAND_WINDOW,
+             last: int = 900) -> None:
+    lvl = panel["lvl"]
+    mkt = mkt or lvl.columns[0]
+    s = lvl[mkt].dropna()
+    P, Pc = oos_p_series(panel, ev, mkt, n_show)
+    show_idx = s.index[-last:]
+    px = s.reindex(show_idx)
+    ma = s.rolling(20).mean().reindex(show_idx)
+    sd = s.rolling(20).std().reindex(show_idx)
+    upper, lower = ma + 2 * sd, ma - 2 * sd
+    Pv = P.reindex(show_idx).ffill()
+    Pcv = Pc.reindex(show_idx).ffill()
+
+    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(11, 7), sharex=True,
+                                  gridspec_kw={"height_ratios": [3, 1]})
+    norm = colors.TwoSlopeNorm(vmin=0.30, vcenter=0.5, vmax=0.70)
+    cmap = matplotlib.colormaps["RdYlGn"]
+    bucket = (Pv * 20).round()
+    seg_id = (bucket != bucket.shift()).cumsum()
+    for _, seg in pd.DataFrame(
+            {"u": upper, "l": lower, "P": Pv, "sid": seg_id}).groupby("sid"):
+        if seg["P"].isna().all():
+            continue
+        ax.fill_between(seg.index, seg["l"], seg["u"],
+                        color=cmap(norm(seg["P"].iloc[0])), alpha=0.55, lw=0)
+    ax.plot(px.index, px.values, color="k", lw=1.0,
+            label=f"level ({mkt}, mode {panel['mode'][mkt]})")
+    sm = cm.ScalarMappable(norm=norm, cmap=cmap)
+    fig.colorbar(sm, ax=(ax, ax2),
+                 label="P(success | regime) - Purged K-Fold + embargo (OOS)")
+    ax.set_title(f"Conditional success cloud - {mkt}, window {n_show} days\n"
+                 "color = probability the signal succeeds (NOT a price forecast)")
+    ax.legend(loc="upper left")
+    m_t = Pcv.map(lambda p: discrete_signal(bet_size_cdf(p)))
+    ax2.fill_between(m_t.index, 0, m_t.values, step="mid",
+                     color="#16c", alpha=0.6)
+    ax2.set_ylim(0, 1.05)
+    ax2.set_ylabel("position size m(t)")
+    ax2.set_xlabel(f"m = 2*Z[z]-1 from CALIBRATED p (Platt), discretized "
+                   f"d={STEP_SIZE} (side from Donchian)")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def fig_cpcv(paths: pd.DataFrame, path: Path) -> None:
+    fig, ax = plt.subplots(figsize=(8.5, 5))
+    x = np.arange(len(paths))
+    ax.axhline(paths["SR_base"].iloc[0], color="#888", lw=1.5,
+               label="base m=1 (constant by construction)")
+    ax.plot(x, paths["SR_filter"], "o-", color="#1a6",
+            label=f"step filter (P >= {P_MIN})")
+    ax.plot(x, paths["SR_cdf"], "s-", color="#16c",
+            label="CDF sizing (AFML 10.3)")
+    ax.plot(x, paths["SR_kelly"], "^-", color="#c61",
+            label=f"Kelly {KELLY_FRAC:.2f} on lower Wilson bound")
+    ax.axhline(0, color="k", lw=0.8, ls="--")
+    ax.set_xlabel("CPCV path")
+    ax.set_ylabel("Sharpe (annualized)")
+    ax.set_title("CPCV (AFML 12.4): Sharpe distribution across paths\n"
+                 f"N={N_GROUPS}, k={K_TEST} -> phi={len(paths)}; "
+                 "maps with carry feature")
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def fig_thesis(tab: pd.DataFrame, path: Path) -> None:
+    order = [("backwardation", 1), ("contango", -1),
+             ("contango", 1), ("backwardation", -1)]
+    labels = ["long @ backwardation\n(aligned)",
+              "short @ contango\n(aligned)",
+              "long @ contango\n(opposed)",
+              "short @ backwardation\n(opposed)"]
+    palette = ["#1a6", "#1a6", "#c33", "#c33"]
+    t = tab.set_index(["basis_state", "side"])
+    p, err_lo, err_hi, neff = [], [], [], []
+    for key in order:
+        if key in t.index:
+            r = t.loc[key]
+            p.append(r["P_success_w"])
+            err_lo.append(r["P_success_w"] - r["CI_low"])
+            err_hi.append(r["CI_high"] - r["P_success_w"])
+            neff.append(r["N_eff"])
+        else:
+            p.append(np.nan)
+            err_lo.append(0)
+            err_hi.append(0)
+            neff.append(0)
+    fig, ax = plt.subplots(figsize=(8.5, 5))
+    x = np.arange(4)
+    ax.bar(x, p, yerr=[err_lo, err_hi], capsize=5, color=palette,
+           alpha=0.8, edgecolor="k")
+    for i, (pi, ni) in enumerate(zip(p, neff)):
+        if np.isfinite(pi):
+            ax.text(i, 0.03, f"Neff={ni:.0f}", ha="center", fontsize=8)
+    ax.axhline(0.5, color="k", ls="--", lw=0.9, label="coin flip (0.5)")
+    ax.set_xticks(x, labels, fontsize=8)
+    ax.set_ylabel("P(success), weighted, Wilson CI (N_eff)")
+    ax.set_title("THESIS: term structure vs momentum success\n"
+                 "(Miffre-Rallis mechanism; markets with C1/C2 basis, "
+                 "pooled windows)")
+    ax.set_ylim(0, 1)
+    ax.legend(loc="upper right", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def demo_roll_handling(out_dir: Path) -> None:
+    print("\n= ROLL HANDLING DEMO (synthetic C1/C2) =")
+    c1, c2, roll_true = synth_c1c2()
+    rolls = roll_true
+    print(f"roll dates: {len(rolls)} (expiry calendar)")
+    heur = detect_rolls_heuristic(c1, c2)
+    precision = float(heur.isin(roll_true).mean()) if len(heur) else np.nan
+    recall = float(roll_true.isin(heur).mean()) if len(roll_true) else np.nan
+    adj_h, _ = build_panama(c1, c2, heur)
+    adj_t, _ = build_panama(c1, c2, rolls)
+    sig_d = float(c1.diff().abs().median())
+    divergence = float((adj_t - adj_h).abs().max()) / sig_d
+    print(f"heuristic (control): precision {precision:.0%}, recall "
+          f"{recall:.0%}; max divergence {divergence:.0f}x median move -> "
+          "dates MUST come from the calendar")
+    adj, gaps = build_panama(c1, c2, rolls)
+    rel = 100 * gaps / c1.reindex(gaps.index)
+    print(f"gaps: median {rel.median():+.2f}%, range "
+          f"[{rel.min():+.2f}%, {rel.max():+.2f}%]; min Panama price "
+          f"{adj.min():.2f}")
+    n = BAND_WINDOW
+    ev_raw = donchian_events(c1, n)
+    ev_adj = donchian_events(adj, n)
+    w_raw = float(ev_raw.index.isin(rolls).mean()) if len(ev_raw) else np.nan
+    w_adj = float(ev_adj.index.isin(rolls).mean()) if len(ev_adj) else np.nan
+    print(f"Donchian({n}) signals on roll days: raw splice {w_raw:.1%} vs "
+          f"Panama {w_adj:.1%} (base rate {len(rolls)/len(c1):.1%}) "
+          "- the excess is windfall (Kaufman p. 912)")
+    fig_roll_audit(c1, adj, rolls, gaps, out_dir / "fig4_roll_audit.png")
+
+
+def audit_real_rolls(panel: dict, out_dir: Path) -> None:
+    if not panel.get("eia_raw"):
+        return
+
+    def _max_jump(s: pd.Series) -> tuple[float, pd.Timestamp]:
+        d = s.diff().abs()
+        return float(d.max() / d.median()), d.idxmax()
+
+    k = ROLL_SESSIONS_BEFORE_EXPIRY
+    print("\n--- [ROLLS] Audit of NYMEX rule-based dates (real EIA C1/C2) ---")
+    print("|move| on roll days / ordinary days (target for Panama ~1.0x)")
+    for name, r in panel["eia_raw"].items():
+        c1, c2, exp = r["c1"], r["c2"], r["expiries"]
+        rolls_e = roll_dates_from_expiry(exp, c1.index)
+        adj_e, _ = build_panama(c1, c2, rolls_e)
+        e_raw, e_adj = roll_jump_ratio(c1, adj_e, rolls_e)
+        pos = c1.index.get_indexer(rolls_e)
+        shifted = {}
+        for d in (-1, 1):
+            rr = c1.index[np.clip(pos + d, 0, len(c1) - 1)]
+            shifted[d] = roll_jump_ratio(c1, build_panama(c1, c2, rr)[0], rr)[1]
+        front, rolls, gaps = r["front"], r["rolls"], r["gaps"]
+        adj_f, _ = build_panama(front, c2, rolls)
+        f_raw, f_adj = roll_jump_ratio(front, adj_f, rolls)
+        jump_e, date_e = _max_jump(adj_e)
+        jump_f, date_f = _max_jump(adj_f)
+        rel = 100 * gaps / front.reindex(gaps.index).abs()
+        print(f"{name}: calendar (EIA convention, {len(rolls_e)} rolls): "
+              f"raw {e_raw:.2f}x -> Panama {e_adj:.2f}x | dates -1 session: "
+              f"{shifted[-1]:.2f}x, +1 session: {shifted[1]:.2f}x")
+        print(f"   traded series ({k} sessions before expiry): "
+              f"raw {f_raw:.2f}x -> Panama {f_adj:.2f}x | median gap "
+              f"{rel.median():+.2f}%")
+        print(f"   largest daily move / median: EIA convention "
+              f"{jump_e:.0f}x ({date_e.date()}) -> traded series {jump_f:.0f}x "
+              f"({date_f.date()}); min Panama in panel "
+              f"{panel['lvl'][name].min():.2f}")
+        fig_roll_audit(front, adj_f, rolls, gaps,
+                       out_dir / f"fig4_roll_audit_{name}.png",
+                       title_suffix=f" - {name} (EIA, roll {k} sessions "
+                                    "before expiry)")
+
+
+def main() -> None:
+    global USE_SYNTHETIC
+    ap = argparse.ArgumentParser(
+        description="Momentum success cloud for commodity futures")
+    ap.add_argument("--synthetic", action="store_true",
+                    help="use synthetic data (mechanics validation)")
+    if ap.parse_args().synthetic:
+        USE_SYNTHETIC = True
+
+    if USE_SYNTHETIC:
+        print("SYNTHETIC DATA (mechanics validation; numbers are meaningless).")
+        panel = prepare_panel_synth()
+    else:
+        print("Downloading real data (Yahoo Finance + EIA)...")
+        panel = prepare_panel_real()
+    lvl = panel["lvl"]
+    n_ene = sum(1 for t in panel["mode"].values() if t == "diff")
+    print(f"Panel: {lvl.shape[1]} markets ({lvl.shape[1]-n_ene} log + "
+          f"{n_ene} energy/diff) x {lvl.shape[0]} days")
+
+    if not USE_SYNTHETIC:
+        audit_real_rolls(panel, OUT)
+        if any(t == "log" for t in panel["mode"].values()):
+            print("WARNING: 'log' markets from Yahoo (=F) are a front-month "
+                  "splice WITHOUT roll adjustment - contango/backwardation\n"
+                  " gaps leak into Donchian signals (especially live cattle "
+                  "and coffee). No free C2 data exists for them.")
+
+    if panel["true_spread"] is not None:
+        rows = []
+        for mkt, tr in panel["mode"].items():
+            if tr != "log":
+                continue
+            ter = tercile_vs_past(get_daily_vol(lvl[mkt]))
+            rows.append(pd.DataFrame({
+                "ter": ter, "cs": panel["cost"][mkt],
+                "truth": panel["true_spread"][mkt]}))
+        val = pd.concat(rows).dropna()
+        val["ter"] = val["ter"].astype(int)
+        val_tab = val.groupby("ter").agg(
+            cs_spread_med=("cs", "median"),
+            true_spread_med=("truth", "median")).reset_index()
+        print("\n--- [CS] Spread recovery validation (log markets) ---")
+        print(val_tab.to_string(index=False, float_format=lambda x: f"{x: .5f}"))
+        print("(known positive level bias for small spreads; the VARIATION "
+              "of cost is what is reliable)")
+
+        def _raw_S(H, L):
+            hl2 = np.log(H / L) ** 2
+            beta = hl2.rolling(2).sum()
+            gamma = np.log(H.rolling(2).max() / L.rolling(2).min()) ** 2
+            den = 3.0 - 2.0 * np.sqrt(2.0)
+            alpha = (np.sqrt(2 * beta) - np.sqrt(beta)) / den \
+                - np.sqrt(gamma / den)
+            return (2 * (np.exp(alpha) - 1) / (1 + np.exp(alpha))).clip(lower=0)
+
+        hi_df, lo_df, cl_df = panel["high"], panel["low"], panel["close_raw"]
+        true_med = float(panel["true_spread"].median().median())
+        log_cols = [c for c, t in panel["mode"].items()
+                    if t == "log" and c in hi_df.columns]
+        raw_l, adj_l, covered = [], [], []
+        for c in log_cols:
+            pc = cl_df[c].shift(1)
+            outside = (pc > hi_df[c]) | (pc < lo_df[c])
+            mask2 = outside | outside.shift(-1, fill_value=False)
+            h2, l2 = overnight_adjust(hi_df[c], lo_df[c], cl_df[c])
+            raw_l.append(_raw_S(hi_df[c], lo_df[c])[mask2].mean())
+            adj_l.append(_raw_S(h2, l2)[mask2].mean())
+            covered.append(float(mask2.mean()))
+        print(f"\n--- [CS] OVERNIGHT adjustment validation (days affected "
+              f"~{np.mean(covered):.0%}) ---")
+        print(f"CS spread on affected days:  unadjusted {np.mean(raw_l):.5f} | "
+              f"adjusted {np.mean(adj_l):.5f} | truth {true_med:.5f}")
+        print("direction consistent with CS 2012: an unadjusted gap inflates "
+              "gamma\n-> spread UNDERSTATED; the adjustment moves it toward "
+              "the truth (isolates intraday noise)")
+
+        ene_cols = [c for c, t in panel["mode"].items() if t == "diff"]
+        if ene_cols:
+            cc = panel["cost"]
+            c1r = panel["close_raw"]
+            floor_share, med_bp = [], []
+            for c in ene_cols:
+                floor = COST_MIN * c1r[c]
+                at_floor = np.isclose(cc[c], floor, rtol=1e-6)
+                floor_share.append(float(at_floor.mean()))
+                med_bp.append(float((cc[c] / c1r[c]).median() * 1e4))
+            print(f"[CS on ENERGY/diff]: median cost "
+                  f"{np.nanmean(med_bp):.1f} bp of front price; at the floor "
+                  f"{np.mean(floor_share):.0%} of days (the rest = dynamic CS "
+                  "in points from the raw front)")
+
+    events = build_events(panel)
+    print(f"\nEvents (layer A): {len(events)}; barriers: "
+          f"{events['barrier'].value_counts(normalize=True).round(2).to_dict()}; "
+          f"mean life {events['dur'].mean():.1f} sessions")
+
+    tab = bucket_table_w(events, ["window", "vol_ter"])
+    tab.to_csv(OUT / "success_cloud.csv", index=False)
+    print("\n--- CLOUD: window x volatility (weighted; payoffs in trgt units) ---")
+    print(tab.to_string(index=False, float_format=lambda x: f"{x: .4f}"))
+
+    print("\n--- Cross-market correlation (Hurst Exhibit 10 logic) ---")
+    print(bucket_table_w(events, ["corr_ter"]).to_string(
+        index=False, float_format=lambda x: f"{x: .4f}"))
+
+    time_tab = operational_time_budget(panel)
+    time_tab.to_csv(OUT / "time_budget.csv", index=False)
+    print("\n--- [TIME] Operational time budget (own contribution; "
+          "variance clock) ---")
+    print(time_tab.to_string(index=False, float_format=lambda x: f"{x: .4f}"))
+    print("(operational share w_i = n_i*sig2_i/V_max; dilation = "
+          "w_i/u_i = sig2_i/sig2_mean;\n compare with P(success|regime) above: "
+          "a regime that is rare in calendar time\n can carry a "
+          "disproportionate share of strategy risk)")
+
+    port_tab = portfolio_clock_decomposition(panel)
+    port_tab.to_csv(OUT / "portfolio_clock.csv", index=False)
+    print("\n--- [TIME] Portfolio clock decomposition (Markowitz frame; "
+          "sigma-scaled returns) ---")
+    print(port_tab.to_string(index=False, float_format=lambda x: f"{x: .4f}"))
+    print("(dOmega = 1+(N-1)*rho_mean: after sigma scaling all clock "
+          "deformation comes from CORRELATION;\n covariance_share = common "
+          "Markowitz part; compare with P(success|corr_ter) above)")
+
+    ene = events[events["carry"] != "none"]
+    if len(ene):
+        print("\n=== MAIN THESIS: P(success | basis state, side) - markets "
+              "with C1/C2 basis ===")
+        thesis_tab = bucket_table_w(ene, ["basis_state", "side"])
+        thesis_tab.to_csv(OUT / "basis_thesis.csv", index=False)
+        print(thesis_tab.to_string(index=False,
+                                   float_format=lambda x: f"{x: .4f}"))
+        print("\n--- carry (position alignment with basis), pooled markets ---")
+        print(bucket_table_w(events, ["carry"]).to_string(
+            index=False, float_format=lambda x: f"{x: .4f}"))
+        if USE_SYNTHETIC:
+            print("(synthetic: carry is BUILT INTO energy prices -> the "
+                  "asymmetry validates the MECHANICS of the thesis test;\n "
+                  "empirical evidence requires real EIA data)")
+        fig_thesis(thesis_tab, OUT / "fig7_basis_thesis.png")
+    else:
+        print("\nWARNING: no markets with a basis -> thesis table skipped.")
+
+    calibration_oos(panel, events, OUT)
+
+    fig_heatmap(tab, OUT / "fig1_heatmap_window_x_vol.png")
+    fig_violin(events, OUT / "fig2_returns_by_vol_regime.png")
+    fig_band(panel, events, OUT / "fig3_success_band.png")
+
+    strat = sequential_events(panel)
+    print(f"\nEvents (layer B): {len(strat)}; median cost per event "
+          f"(trgt units): {(strat['cost']/strat['trgt']).median():.3f}")
+    paths, m_mean = cpcv_sharpe_paths(panel, strat)
+    if not paths.empty:
+        print(f"\n--- CPCV: {len(paths)} paths (N={N_GROUPS}, k={K_TEST}) ---")
+        print(paths.to_string(index=False, float_format=lambda x: f"{x: .3f}"))
+        print("(constant base by construction = path assembly check)")
+        print(f"mean exposure m: base {m_mean[0]:.2f} | filter "
+              f"{m_mean[1]:.2f} | cdf {m_mean[2]:.2f} | kelly {m_mean[3]:.2f}")
+        for c in ("SR_base", "SR_filter", "SR_cdf", "SR_kelly"):
+            if paths[c].isna().all():
+                print(f"{c}: no trades (m=0 everywhere) - conservative Kelly "
+                      "REFUSES to bet with a negative net edge; correct "
+                      "behavior")
+                continue
+            print(f"{c}: mean {paths[c].mean():+.3f}, sigma "
+                  f"{paths[c].std():.3f}, min {paths[c].min():+.3f}, "
+                  f"max {paths[c].max():+.3f}")
+        for c in ("SR_filter", "SR_cdf", "SR_kelly"):
+            if paths[c].isna().all():
+                continue
+            print(f"{c} > base on "
+                  f"{float((paths[c] > paths['SR_base']).mean()):.0%} of paths")
+        fig_cpcv(paths, OUT / "fig5_cpcv_sharpe.png")
+
+    pbo_cscv(panel, OUT)
+    demo_roll_handling(OUT)
+
+    print(f"\nResults saved to: {OUT.resolve()}")
+    print("Files: fig1-fig8 (.png), success_cloud.csv, basis_thesis.csv, "
+          "time_budget.csv, portfolio_clock.csv, pbo_log.csv")
+
+
+if __name__ == "__main__":
+    main()
