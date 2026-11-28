@@ -61,7 +61,7 @@ Downloads are cached in `data/` (Yahoo: 1 day, EIA: 30 days). Data files are not
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt        # or requirements-lock.txt for the exact tested versions
 python momentum_analysis.py
 ```
 
@@ -72,6 +72,18 @@ python momentum_analysis.py --synthetic
 ```
 
 A full run on real data takes about 30 seconds after the first download.
+
+Tests (offline, about 20 seconds; `-m "not slow"` skips the full synthetic run):
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+They cover Donchian events, triple-barrier labels, uniqueness weights, Wilson intervals, Benjamini-Hochberg
+q-values, purging, Panama adjustment, the NYMEX expiry rules, Corwin-Schultz on synthetic spreads, Platt
+calibration, bet sizing, the Deflated Sharpe Ratio and a full `--synthetic` run.
+`requirements-lock.txt` pins the versions the tests and CI use.
 
 ## Configuration
 

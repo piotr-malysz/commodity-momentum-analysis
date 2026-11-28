@@ -6,16 +6,15 @@ import itertools
 import math
 import ssl
 import time
-from statistics import NormalDist
 import urllib.request
 from collections import defaultdict
 from pathlib import Path
+from statistics import NormalDist
 
+import matplotlib
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 from matplotlib import cm, colors
 
 try:
@@ -74,7 +73,6 @@ SEED = 42
 N_SYNTH_LOG, N_SYNTH_ENE, T_SYNTH = 5, 3, 6000
 
 OUT = Path("results")
-OUT.mkdir(exist_ok=True)
 
 VOL_REGIME = {0: "low vol", 1: "mid vol", 2: "high vol"}
 CORR_REGIME = {0: "low corr", 1: "mid corr", 2: "high corr"}
@@ -1607,14 +1605,16 @@ def holdout_evaluation(panel: dict, start: pd.Timestamp, out_dir: Path) -> None:
           "into in-sample data)")
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     global USE_SYNTHETIC
     ap = argparse.ArgumentParser(
         description="Momentum success cloud for commodity futures")
     ap.add_argument("--synthetic", action="store_true",
                     help="use synthetic data (mechanics validation)")
-    if ap.parse_args().synthetic:
+    if ap.parse_args(argv).synthetic:
         USE_SYNTHETIC = True
+    matplotlib.use("Agg")
+    OUT.mkdir(parents=True, exist_ok=True)
 
     if USE_SYNTHETIC:
         print("SYNTHETIC DATA (mechanics validation; numbers are meaningless).")
