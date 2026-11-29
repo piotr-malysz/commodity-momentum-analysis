@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import itertools
 import math
+import hashlib
 import ssl
 import time
 from statistics import NormalDist
@@ -29,6 +30,20 @@ YAHOO_SYMBOLS = {
     "gold": "GC=F", "silver": "SI=F", "copper": "HG=F",
     "coffee": "KC=F", "live_cattle": "LE=F",
 }
+# Yahoo "=F" closes are not adjusted for contract rolls, and a Donchian
+# breakout fires on the roll gap itself. The signal and the barriers therefore
+# use back-adjusted Bloomberg generic first contracts (ArturSepp/
+# TrendFollowingSystems, pinned commit, SHA-256 checked); Yahoo high/low/close
+# are kept only for the Corwin-Schultz spread, which uses within-day ratios.
+ADJUSTED_LEVELS = True
+SEPP_COLUMNS = {
+    "gold": "GC1 Comdty", "silver": "SI1 Comdty", "copper": "HG1 Comdty",
+    "coffee": "KC1 Comdty", "live_cattle": "LC1 Comdty",
+}
+SEPP_URL = ("https://raw.githubusercontent.com/ArturSepp/TrendFollowingSystems/"
+            "6d886c6aa755ab28354ff99d95e2ed6f3ba872b6/src/trendfollowing/"
+            "resources/futures/tf_system_data_prices.csv")
+SEPP_SHA256 = ("454c0292dea4d817526042ff10db9e7b35b6c5c1ebb210f97ca97a449a739ace")
 EIA_MARKETS: dict[str, dict] = {
     "wti_crude": {"c1": "pet/RCLC1", "c2": "pet/RCLC2",
                   "rule": "CL", "ohlc": "CL=F"},
@@ -42,13 +57,16 @@ EIA_FILES: dict[str, tuple] = {}
 
 EIA_URL = "https://www.eia.gov/dnav/{category}/hist_xls/{sid}d.xls"
 DATA_DIR = Path("data")
-YAHOO_CACHE_DAYS = 1.0
-EIA_CACHE_DAYS = 30.0
+# Downloaded files are kept in data/ and reused, so a rerun sees the same
+# prices; --refresh-data downloads them again.
+YAHOO_CACHE_DAYS = float("inf")
+EIA_CACHE_DAYS = float("inf")
 COMMON_WINDOW = True
 ROLL_SESSIONS_BEFORE_EXPIRY = 5
 
 N_GRID = [10, 20, 30, 40, 60, 80, 100, 120]
 PT_MULT, SL_MULT, H_VERT = 2.0, 2.0, 40
+ENTRY_LAG = 1
 SPAN_VOL = 100
 RANK_WIN, CORR_WIN = 756, 60
 CORR_MIN_FRAC = 0.75
@@ -135,6 +153,26 @@ def fetch_yahoo_ohlc(symbol: str) -> pd.DataFrame:
             print(f"  WARNING: {symbol} - using stale cache ({err})")
     df = pd.read_csv(path, parse_dates=["Date"], index_col="Date")
     return clean_ohlc(df)
+
+
+def fetch_adjusted_closes() -> pd.DataFrame:
+    DATA_DIR.mkdir(exist_ok=True)
+    path = DATA_DIR / "tf_system_data_prices.csv"
+
+    def ok() -> bool:
+        return (path.exists() and hashlib.sha256(path.read_bytes())
+                .hexdigest() == SEPP_SHA256)
+
+    if not ok():
+        req = urllib.request.Request(SEPP_URL,
+                                     headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=120,
+                                    context=_ssl_context()) as resp:
+            path.write_bytes(resp.read())
+        if not ok():
+            raise RuntimeError(f"checksum mismatch for {SEPP_URL}")
+    df = pd.read_csv(path, index_col=0, parse_dates=True)
+    return df.sort_index()
 
 
 def _read_eia_xls(path: Path) -> pd.DataFrame:
@@ -528,20 +566,47 @@ def prepare_panel_real() -> dict:
     acc = {"lvl": {}, "cost": {}, "basis": {}, "mode": {}, "eia_raw": {}}
     hi, lo, cl = {}, {}, {}
 
+    adjusted = None
+    if ADJUSTED_LEVELS:
+        try:
+            adjusted = fetch_adjusted_closes()
+            print("Back-adjusted generic futures (Bloomberg, via "
+                  "ArturSepp/TrendFollowingSystems) for the signal levels")
+        except Exception as exc:
+            print(f"  WARNING: adjusted closes unavailable ({exc}); "
+                  "falling back to unadjusted Yahoo closes with roll gaps")
+
     print("Yahoo Finance (yfinance):")
     for name, sym in YAHOO_SYMBOLS.items():
         try:
-            df = fetch_yahoo_ohlc(sym)
-            close = df["Close"].dropna()
+            df = None
+            try:
+                df = fetch_yahoo_ohlc(sym)
+            except Exception as exc:
+                if adjusted is None:
+                    raise
+                print(f"  {name}: no Yahoo OHLC ({exc}); cost = floor")
+            col = SEPP_COLUMNS.get(name)
+            if adjusted is not None and col in adjusted.columns:
+                close = adjusted[col].dropna()
+                close = close[close > 0]
+                source = "adjusted"
+            else:
+                close = df["Close"].dropna()
+                source = "Yahoo, unadjusted"
             acc["lvl"][name] = np.log(close)
-            hi[name], lo[name], cl[name] = df["High"], df["Low"], df["Close"]
             acc["basis"][name] = pd.Series(np.nan, index=close.index)
             acc["mode"][name] = "log"
-            cs = corwin_schultz_spread(df["High"], df["Low"], df["Close"])
-            coverage = float(cs.reindex(close.index).notna().mean())
-            acc["cost"][name] = (cs.clip(lower=COST_MIN).fillna(COST_MIN)
-                                 .reindex(close.index))
-            print(f"  ok (log): {name} ({sym}), {len(close)} obs. "
+            if df is not None:
+                hi[name], lo[name], cl[name] = df["High"], df["Low"], df["Close"]
+                cs = corwin_schultz_spread(df["High"], df["Low"], df["Close"])
+                coverage = float(cs.reindex(close.index).notna().mean())
+                acc["cost"][name] = (cs.clip(lower=COST_MIN).reindex(close.index)
+                                     .fillna(COST_MIN))
+            else:
+                coverage = 0.0
+                acc["cost"][name] = pd.Series(COST_MIN, index=close.index)
+            print(f"  ok (log, {source}): {name} ({sym}), {len(close)} obs. "
                   f"{close.index[0].date()}..{close.index[-1].date()}; "
                   f"CS coverage {coverage:.0%}")
         except Exception as exc:
@@ -609,11 +674,15 @@ def apply_triple_barrier(lvl: pd.Series, signals: pd.DataFrame,
     idx, vals, n = lvl.index, lvl.values, len(lvl)
     pos = {t: i for i, t in enumerate(idx)}
     rows = []
-    for t0, row in signals.iterrows():
-        i0 = pos[t0]
+    for t_sig, row in signals.iterrows():
+        # The breakout is known only at the close that forms it, so the trade
+        # enters ENTRY_LAG sessions later; the barrier width uses volatility
+        # known at the signal.
+        i_sig = pos[t_sig]
+        i0 = i_sig + ENTRY_LAG
         if i0 + 1 >= n:
             continue
-        tr = trgt.iloc[i0]
+        tr = trgt.iloc[i_sig]
         if not np.isfinite(tr) or tr <= 0:
             continue
         side = int(row["side"])
@@ -631,7 +700,8 @@ def apply_triple_barrier(lvl: pd.Series, signals: pd.DataFrame,
             j, barrier = int(i_up), "PT"
         else:
             j, barrier = int(i_dn), "SL"
-        rows.append({"t0": t0, "t1": idx[i0 + 1 + j], "side": side,
+        rows.append({"t_sig": t_sig, "t0": idx[i0], "t1": idx[i0 + 1 + j],
+                     "side": side,
                      "trgt": tr, "ret": float(path[j]), "barrier": barrier,
                      "dur": j + 1})
     return pd.DataFrame(rows)
@@ -762,10 +832,11 @@ def _attach_features(ev: pd.DataFrame, mkt: str, vol_ter: pd.Series,
                      basis: pd.Series) -> pd.DataFrame:
     ev = ev.copy()
     ev["market"] = mkt
-    ev["vol_ter"] = vol_ter.reindex(ev["t0"]).values
-    ev["corr_ter"] = corr_ter.reindex(ev["t0"]).values
+    known = ev["t_sig"] if "t_sig" in ev else ev["t0"]
+    ev["vol_ter"] = vol_ter.reindex(known).values
+    ev["corr_ter"] = corr_ter.reindex(known).values
     ev["cost"] = cost.reindex(ev["t0"]).values
-    b0 = basis.reindex(ev["t0"]).values
+    b0 = basis.reindex(known).values
     ev["basis0"] = b0
     ev["basis_state"] = np.where(np.isnan(b0), "none",
                                  np.where(b0 >= 0, "contango", "backwardation"))
@@ -782,6 +853,22 @@ def _finalize(rows: list[pd.DataFrame]) -> pd.DataFrame:
     return out
 
 
+def _relative_vol(panel: dict, mkt: str, trgt: pd.Series) -> pd.Series:
+    """Volatility as a share of price for the regime terciles.
+
+    In difference mode (Panama-adjusted energy) trgt is in USD per contract
+    unit, so its level rises with the price; ranking it against its own past
+    would confuse a high price with a volatile market. Dividing by the front
+    price gives a percentage volatility comparable across price levels."""
+    if panel["mode"].get(mkt) != "diff":
+        return trgt
+    raw = (panel.get("eia_raw") or {}).get(mkt)
+    if raw is None or "front" not in raw:
+        return trgt
+    front = raw["front"].reindex(trgt.index).abs()
+    return trgt / front.where(front > 0)
+
+
 def build_events(panel: dict) -> pd.DataFrame:
     lvl, cost, basis = panel["lvl"], panel["cost"], panel["basis"]
     corr_ter_all = corr_tercile(panel)
@@ -789,7 +876,7 @@ def build_events(panel: dict) -> pd.DataFrame:
     for mkt in lvl.columns:
         s = lvl[mkt].dropna()
         trgt = get_daily_vol(s)
-        vol_ter = tercile_vs_past(trgt)
+        vol_ter = tercile_vs_past(_relative_vol(panel, mkt, trgt))
         for n in N_GRID:
             sig = donchian_events(s, n)
             if sig.empty:
@@ -812,7 +899,7 @@ def sequential_events(panel: dict, n: int = BAND_WINDOW) -> pd.DataFrame:
     for mkt in lvl.columns:
         s = lvl[mkt].dropna()
         trgt = get_daily_vol(s)
-        vol_ter = tercile_vs_past(trgt)
+        vol_ter = tercile_vs_past(_relative_vol(panel, mkt, trgt))
         ev = apply_triple_barrier(s, donchian_events(s, n), trgt)
         if ev.empty:
             continue
@@ -830,10 +917,13 @@ def sequential_events(panel: dict, n: int = BAND_WINDOW) -> pd.DataFrame:
 
 
 def purge_mask(ev: pd.DataFrame, t_start, t_end, emb_end) -> pd.Series:
-    c1 = (ev["t0"] >= t_start) & (ev["t0"] <= t_end)
+    # an event's information span starts at the signal (t_sig), one session
+    # before the entry (t0), and ends at the exit (t1)
+    t_a = ev["t_sig"] if "t_sig" in ev else ev["t0"]
+    c1 = (t_a >= t_start) & (t_a <= t_end)
     c2 = (ev["t1"] >= t_start) & (ev["t1"] <= t_end)
-    c3 = (ev["t0"] <= t_start) & (ev["t1"] >= t_end)
-    emb = (ev["t0"] > t_end) & (ev["t0"] <= emb_end)
+    c3 = (t_a <= t_start) & (ev["t1"] >= t_end)
+    emb = (t_a > t_end) & (t_a <= emb_end)
     return c1 | c2 | c3 | emb
 
 
@@ -1608,13 +1698,19 @@ def holdout_evaluation(panel: dict, start: pd.Timestamp, out_dir: Path) -> None:
 
 
 def main() -> None:
-    global USE_SYNTHETIC
+    global USE_SYNTHETIC, YAHOO_CACHE_DAYS, EIA_CACHE_DAYS
     ap = argparse.ArgumentParser(
         description="Momentum success cloud for commodity futures")
     ap.add_argument("--synthetic", action="store_true",
                     help="use synthetic data (mechanics validation)")
-    if ap.parse_args().synthetic:
+    ap.add_argument("--refresh-data", action="store_true",
+                    help="download Yahoo and EIA files again instead of "
+                         "reusing the snapshots in data/")
+    cli = ap.parse_args()
+    if cli.synthetic:
         USE_SYNTHETIC = True
+    if cli.refresh_data:
+        YAHOO_CACHE_DAYS = EIA_CACHE_DAYS = 0.0
 
     if USE_SYNTHETIC:
         print("SYNTHETIC DATA (mechanics validation; numbers are meaningless).")
