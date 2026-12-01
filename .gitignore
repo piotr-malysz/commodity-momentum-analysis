@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 data/
-results/
+results/pbo_log.csv
 *.log
 .DS_Store
+.pytest_cache/
+.ruff_cache/

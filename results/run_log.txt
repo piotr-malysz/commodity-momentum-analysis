@@ -1,0 +1,194 @@
+Real data: back-adjusted commodity futures (Sepp file)
+Back-adjusted generic futures (Bloomberg, via ArturSepp/TrendFollowingSystems, pinned commit, SHA-256 checked)
+Common panel window: 1990-04-05 .. 2026-07-10 (27 markets)
+Third key of the success map: trend
+Panel: 27 markets (27 log + 0 energy/diff) x 9462 days
+Research window: 1990-04-05 .. 2021-01-29; holdout from 2021-02-01 (15% of sessions) stays untouched until the final section.
+
+Events (layer A): 147507; barriers: {'PT': 0.52, 'SL': 0.48, 'V': 0.0}; mean life 7.7 sessions
+
+--- CLOUD: window x volatility (weighted; payoffs in trgt units) ---
+ window  vol_ter           N       N_eff  P_success_w  CI_low  CI_high  avg_win  avg_loss  expectancy_w  P_boot_low  P_boot_high  E_boot_low  E_boot_high  p_value  q_value
+     10        0  12819.0000  10832.5912       0.5133  0.5039   0.5227   2.6060   -2.7798       -0.0154      0.4995       0.5271     -0.0959       0.0629   0.6374   0.9351
+     10        1   9899.0000   8418.4742       0.5062  0.4955   0.5169   2.6017   -2.7221       -0.0273      0.4919       0.5198     -0.1049       0.0503   0.7662   0.9351
+     10        2  12064.0000  10311.4849       0.5010  0.4913   0.5106   2.5974   -2.6762       -0.0343      0.4854       0.5148     -0.1193       0.0408   0.7992   0.9351
+     20        0   9344.0000   8158.2179       0.5084  0.4976   0.5193   2.5969   -2.7827       -0.0476      0.4932       0.5235     -0.1339       0.0354   0.8541   0.9351
+     20        1   7092.0000   6228.0415       0.4983  0.4859   0.5107   2.6207   -2.7275       -0.0626      0.4813       0.5158     -0.1579       0.0322   0.9001   0.9351
+     20        2   8562.0000   7543.7542       0.5000  0.4888   0.5113   2.5997   -2.6836       -0.0418      0.4829       0.5164     -0.1394       0.0455   0.8282   0.9351
+     30        0   7792.0000   6829.0718       0.5095  0.4977   0.5214   2.6022   -2.7848       -0.0399      0.4925       0.5273     -0.1337       0.0596   0.7682   0.9351
+     30        1   5755.0000   5079.2408       0.4949  0.4812   0.5087   2.6314   -2.7367       -0.0799      0.4774       0.5132     -0.1844       0.0200   0.9351   0.9351
+     30        2   6899.0000   6116.0726       0.5062  0.4937   0.5188   2.6064   -2.6947       -0.0111      0.4870       0.5241     -0.1145       0.0878   0.5934   0.9351
+     40        0   6874.0000   6032.4302       0.5133  0.5007   0.5259   2.6083   -2.7860       -0.0171      0.4964       0.5307     -0.1083       0.0796   0.6154   0.9351
+     40        1   4977.0000   4402.7284       0.4993  0.4845   0.5140   2.6295   -2.7484       -0.0634      0.4799       0.5187     -0.1749       0.0499   0.8571   0.9351
+     40        2   5876.0000   5218.7098       0.5055  0.4920   0.5191   2.6276   -2.7028       -0.0081      0.4849       0.5247     -0.1206       0.0976   0.5684   0.9351
+     60        0   5848.0000   5139.5400       0.5173  0.5037   0.5310   2.6023   -2.7968       -0.0037      0.4982       0.5370     -0.1099       0.1060   0.4975   0.9351
+     60        1   4095.0000   3621.3390       0.5120  0.4957   0.5282   2.6216   -2.7755       -0.0124      0.4905       0.5346     -0.1314       0.1151   0.5864   0.9351
+     60        2   4745.0000   4228.7514       0.5078  0.4927   0.5228   2.6323   -2.7214       -0.0030      0.4838       0.5295     -0.1308       0.1141   0.5405   0.9351
+     80        0   5141.0000   4520.6072       0.5218  0.5073   0.5364   2.6120   -2.8053        0.0216      0.5009       0.5436     -0.0970       0.1428   0.3576   0.9351
+     80        1   3581.0000   3176.3373       0.5222  0.5048   0.5395   2.6334   -2.7912        0.0416      0.5014       0.5450     -0.0790       0.1746   0.2567   0.9351
+     80        2   4085.0000   3651.1754       0.5201  0.5039   0.5363   2.6445   -2.7405        0.0603      0.4949       0.5431     -0.0753       0.1836   0.2028   0.9351
+    100        0   4666.0000   4107.5561       0.5244  0.5091   0.5396   2.6113   -2.8213        0.0274      0.5033       0.5459     -0.0930       0.1472   0.3197   0.9351
+    100        1   3235.0000   2873.9117       0.5262  0.5079   0.5444   2.6365   -2.7945        0.0634      0.5044       0.5485     -0.0561       0.1999   0.1688   0.9351
+    100        2   3629.0000   3260.0090       0.5212  0.5041   0.5383   2.6498   -2.7513        0.0639      0.4949       0.5461     -0.0816       0.1985   0.2208   0.9351
+    120        0   4268.0000   3761.5766       0.5233  0.5074   0.5393   2.6076   -2.8254        0.0179      0.4996       0.5468     -0.1137       0.1502   0.3786   0.9351
+    120        1   2974.0000   2639.0649       0.5339  0.5148   0.5529   2.6352   -2.8128        0.0959      0.5122       0.5559     -0.0417       0.2286   0.0729   0.9351
+    120        2   3287.0000   2958.4271       0.5221  0.5041   0.5401   2.6720   -2.7492        0.0812      0.4947       0.5479     -0.0770       0.2240   0.1718   0.9351
+
+--- Cross-market correlation (Hurst Exhibit 10 logic) ---
+ corr_ter           N       N_eff  P_success_w  CI_low  CI_high  avg_win  avg_loss  expectancy_w  P_boot_low  P_boot_high  E_boot_low  E_boot_high  p_value  q_value
+        0  47691.0000  41582.4434       0.5113  0.5065   0.5161   2.5920   -2.7500       -0.0188      0.4920       0.5300     -0.1247       0.0806   0.6194   0.7862
+        1  44634.0000  38966.7097       0.5021  0.4971   0.5071   2.6324   -2.7417       -0.0434      0.4834       0.5197     -0.1559       0.0632   0.7862   0.7862
+        2  55182.0000  48345.5062       0.5166  0.5121   0.5210   2.6213   -2.7591        0.0202      0.4967       0.5359     -0.0921       0.1241   0.3526   0.7862
+
+--- [TIME] Operational time budget (own contribution; variance clock) ---
+  regime  days  calendar_share  operational_share  dilation
+ low vol 71678          0.3645             0.2119    0.5815
+ mid vol 55917          0.2843             0.2545    0.8951
+high vol 69073          0.3512             0.5335    1.5191
+(operational share w_i = n_i*sig2_i/V_max; dilation = w_i/u_i = sig2_i/sig2_mean;
+ compare with P(success|regime) above: a regime that is rare in calendar time
+ can carry a disproportionate share of strategy risk)
+
+--- [TIME] Portfolio clock decomposition (Markowitz frame; sigma-scaled returns) ---
+   regime  days  calendar_share  operational_share  dilation  covariance_share  covariance_share_theory  mean_corr
+ low corr  2319          0.3203             0.2555    0.7979            0.7474                   0.7474     0.1138
+ mid corr  2216          0.3060             0.2934    0.9587            0.7897                   0.7897     0.1445
+high corr  2706          0.3737             0.4511    1.2070            0.8330                   0.8330     0.1918
+(dOmega = 1+(N-1)*rho_mean: after sigma scaling all clock deformation comes from CORRELATION;
+ covariance_share = common Markowitz part; compare with P(success|corr_ter) above)
+
+No markets with a basis -> carry thesis not tested with this source.
+
+=== TURNING POINTS: P(success | breakout with or against the 12-month trend, side) ===
+  trend  side           N       N_eff  P_success_w  CI_low  CI_high  avg_win  avg_loss  expectancy_w  P_boot_low  P_boot_high  E_boot_low  E_boot_high  p_value  q_value
+against    -1  21667.0000  19086.6211       0.4747  0.4676   0.4818   2.6424   -2.6755       -0.1513      0.4468       0.5000     -0.3031      -0.0083   0.9790   1.0000
+against     1  23661.0000  20499.6698       0.4675  0.4606   0.4743   2.6083   -2.7252       -0.2320      0.4457       0.4901     -0.3572      -0.1110   1.0000   1.0000
+   with    -1  51206.0000  44708.0657       0.5147  0.5100   0.5193   2.6267   -2.7549        0.0147      0.4912       0.5375     -0.1143       0.1443   0.4186   0.8372
+   with     1  50972.0000  44603.2543       0.5419  0.5372   0.5465   2.5966   -2.7980        0.1251      0.5158       0.5650     -0.0134       0.2561   0.0460   0.1838
+  trend  vol_ter           N       N_eff  P_success_w  CI_low  CI_high  avg_win  avg_loss  expectancy_w  P_boot_low  P_boot_high  E_boot_low  E_boot_high  p_value  q_value
+against        0  15536.0000  13514.7705       0.4868  0.4784   0.4952   2.6512   -2.7574       -0.1245      0.4611       0.5097     -0.2709       0.0119   0.9660   1.0000
+against        1  11913.0000  10474.2187       0.4495  0.4400   0.4590   2.6492   -2.7101       -0.3011      0.4248       0.4734     -0.4395      -0.1659   1.0000   1.0000
+against        2  17879.0000  15602.5960       0.4720  0.4642   0.4799   2.5855   -2.6475       -0.1773      0.4429       0.4986     -0.3285      -0.0410   0.9940   1.0000
+   with        0  41216.0000  35803.2997       0.5258  0.5206   0.5310   2.5885   -2.8078        0.0296      0.5061       0.5465     -0.0848       0.1439   0.2867   0.5734
+   with        1  29695.0000  25932.8002       0.5329  0.5268   0.5389   2.6135   -2.7728        0.0974      0.5130       0.5525     -0.0179       0.2084   0.0450   0.2697
+   with        2  31267.0000  27625.0316       0.5270  0.5211   0.5329   2.6373   -2.7390        0.0944      0.5036       0.5492     -0.0369       0.2138   0.0949   0.2847
+
+--- P(success) by sector ---
+   sector           N       N_eff  P_success_w  CI_low  CI_high  avg_win  avg_loss  expectancy_w  P_boot_low  P_boot_high  E_boot_low  E_boot_high  p_value  q_value
+   energy  28744.0000  24994.4002       0.5338  0.5276   0.5400   2.6513   -2.6967        0.1581      0.5052       0.5642     -0.0091       0.3317   0.0340   0.1698
+   grains  44699.0000  39222.6879       0.5137  0.5088   0.5187   2.5886   -2.7600       -0.0123      0.4885       0.5373     -0.1552       0.1162   0.5824   0.9707
+livestock  16233.0000  14283.8604       0.5189  0.5107   0.5270   2.6028   -2.7270        0.0384      0.4918       0.5443     -0.1096       0.1744   0.3077   0.7692
+   metals  25772.0000  22294.2667       0.4953  0.4887   0.5018   2.6629   -2.7583       -0.0733      0.4718       0.5177     -0.2057       0.0549   0.8581   0.9970
+    softs  32059.0000  28110.7133       0.4932  0.4874   0.4991   2.5884   -2.7881       -0.1363      0.4757       0.5104     -0.2349      -0.0468   0.9970   0.9970
+
+--- P(success) by volatility regime, all windows ---
+ vol_ter           N       N_eff  P_success_w  CI_low  CI_high  avg_win  avg_loss  expectancy_w  P_boot_low  P_boot_high  E_boot_low  E_boot_high  p_value  q_value
+       0  56752.0000  49312.2769       0.5149  0.5105   0.5193   2.6050   -2.7929       -0.0134      0.4988       0.5315     -0.1028       0.0796   0.6004   0.6823
+       1  41608.0000  36390.3334       0.5081  0.5029   0.5132   2.6229   -2.7519       -0.0211      0.4909       0.5247     -0.1154       0.0749   0.6823   0.6823
+       2  49147.0000  43219.1975       0.5076  0.5029   0.5123   2.6202   -2.7043       -0.0017      0.4892       0.5248     -0.1017       0.0943   0.5265   0.6823
+
+--- [CALIBRATION] OOS validation (Purged K-Fold + embargo) ---
+log-loss of the base rate (no conditioning): 0.6932; calibrated success map 0.6928; gain +0.059% [95% block bootstrap -0.056%, +0.177%]
+log-loss (AFML 9.4): raw 0.6935 -> calibrated 0.6928  (change -0.0006)
+Brier:               raw 0.2501 -> calibrated 0.2498  (change -0.0003)
+(Platt fitted on out-of-fold bucket predictions from an inner purged 4-fold split;
+ calibration is an ENGINEERING CHOICE - AFML does not cover it; log-loss penalizes confident mistakes: AFML 9.4)
+
+Events (layer B): 10053; median cost per event (trgt units): 0.055
+
+--- CPCV: 7 paths (N=8, k=2) ---
+ path  SR_base  SR_filter  SR_cdf  SR_kelly
+    0    0.244      0.184   0.135       NaN
+    1    0.244      0.302   0.255       NaN
+    2    0.244      0.203   0.321       NaN
+    3    0.244      0.308   0.328       NaN
+    4    0.244      0.322   0.384       NaN
+    5    0.244      0.288   0.404       NaN
+    6    0.244      0.270   0.493       NaN
+(constant base by construction = path assembly check)
+mean exposure m: base 1.00 | filter 0.28 | cdf 0.04 | kelly 0.00
+SR_base: mean +0.244, sigma 0.000, min +0.244, max +0.244
+SR_filter: mean +0.268, sigma 0.054, min +0.184, max +0.322
+SR_cdf: mean +0.331, sigma 0.114, min +0.135, max +0.493
+SR_kelly: no trades (m=0 everywhere) - conservative Kelly REFUSES to bet with a negative net edge; correct behavior
+SR_filter > base on 71% of paths
+SR_cdf > base on 86% of paths
+
+--- [PBO] CSCV: S=8 -> 70 splits (skipped 0) ---
+PBO = P(lambda <= 0) = 12.9%; median lambda = +0.693; range [-2.08, +2.08]
+most frequent IS winner: window120 (38/70); N=8 -> lambda bounded to +/-2.08
+Deflated Sharpe (Bailey & Lopez de Prado 2014): best of 8 windows = window120, SR +0.450; expected max SR of 8 null trials 0.173 -> DSR = 94.1%
+(DSR = probability that the best window's true Sharpe beats what pure selection luck would produce; > 95% is the usual bar)
+
+=== HOLDOUT (untouched until now): 2021-02-01 .. 2026-07-10 ===
+layer B: maps fitted on 10051 events that ended before the holdout; applied to 1985 holdout events
+  rule  events  mean_exposure  sharpe
+  base    1985          1.000   0.371
+filter    1985          0.249   0.766
+   cdf    1985          0.040   0.864
+ kelly    1985          0.000     NaN
+
+--- holdout replication of the turning-point split (layer A) ---
+  trend           N       N_eff  P_success_w  CI_low  CI_high  avg_win  avg_loss  expectancy_w  P_boot_low  P_boot_high  E_boot_low  E_boot_high  p_value  q_value
+against   8368.0000   7319.2074       0.4622  0.4508   0.4736   2.6273   -2.6730       -0.2232      0.4194       0.5023     -0.4393      -0.0253   0.9860   0.9860
+   with  19055.0000  16722.9410       0.5223  0.5148   0.5299   2.6126   -2.7252        0.0629      0.4826       0.5606     -0.1356       0.2610   0.2418   0.4835
+(evaluate the holdout ONCE: re-tuning after looking at it turns it into in-sample data)
+
+--- [BENCHMARKS] Sharpe of simple trend rules (equal risk per market) ---
+                                                SR cost x0  SR cost x1  SR cost x2  SR cost x4
+strategy                              period                                                  
+Donchian 40 breakouts, triple barrier holdout        0.675       0.425       0.176      -0.323
+                                      research       0.490       0.235      -0.020      -0.530
+Donchian 40, always in                holdout        0.375       0.337       0.299       0.223
+                                      research       0.730       0.687       0.644       0.558
+TSMOM 12 months                       holdout        0.828       0.766       0.705       0.582
+                                      research       1.013       0.943       0.872       0.732
+
+--- [BARRIERS] Breakout trades by barrier design (Donchian 40, equal risk per market) ---
+                                     design                  trades  cost_mult  events  mean_days  share_time_limit  sharpe_research  sharpe_holdout
+           2 daily sigma, 40 days (default)           all breakouts      1.000   12048      7.573             0.004            0.235           0.425
+           2 daily sigma, 40 days (default)           all breakouts      2.000   12048      7.573             0.004           -0.020           0.176
+           2 daily sigma, 40 days (default) with the 12-month trend      1.000    8300      7.553             0.004            0.484           0.663
+           2 daily sigma, 40 days (default) with the 12-month trend      2.000    8300      7.553             0.004            0.264           0.444
+                2 sigma x sqrt(10), 60 days           all breakouts      1.000    5236     35.220             0.265            0.368           0.097
+                2 sigma x sqrt(10), 60 days           all breakouts      2.000    5236     35.220             0.265            0.292           0.029
+                2 sigma x sqrt(10), 60 days with the 12-month trend      1.000    3590     34.414             0.252            0.647           0.621
+                2 sigma x sqrt(10), 60 days with the 12-month trend      2.000    3590     34.414             0.252            0.586           0.566
+               2 sigma x sqrt(20), 120 days           all breakouts      1.000    3053     66.826             0.244            0.571           0.392
+               2 sigma x sqrt(20), 120 days           all breakouts      2.000    3053     66.826             0.244            0.529           0.356
+               2 sigma x sqrt(20), 120 days with the 12-month trend      1.000    2228     64.376             0.226            0.685           0.683
+               2 sigma x sqrt(20), 120 days with the 12-month trend      2.000    2228     64.376             0.226            0.650           0.654
+stop 2 sigma x sqrt(10), no target, 60 days           all breakouts      1.000    3938     48.472             0.632            0.460           0.082
+stop 2 sigma x sqrt(10), no target, 60 days           all breakouts      2.000    3938     48.472             0.632            0.411           0.038
+stop 2 sigma x sqrt(10), no target, 60 days with the 12-month trend      1.000    2504     49.161             0.653            0.724           0.608
+stop 2 sigma x sqrt(10), no target, 60 days with the 12-month trend      2.000    2504     49.161             0.653            0.685           0.575
+
+--- [ALPHA] Breakout portfolios regressed on 12-month TSMOM (unit volatility, Newey-West) ---
+                                                             strategy   period   corr   beta  alpha_sharpe  alpha_t
+                                               Donchian 40, always in research  0.458  0.458         0.236    1.442
+                                               Donchian 40, always in  holdout  0.489  0.489        -0.038   -0.103
+                          breakouts, 2 daily sigma, 40 days (default) research  0.313  0.313        -0.057   -0.328
+                          breakouts, 2 daily sigma, 40 days (default)  holdout  0.317  0.317         0.183    0.459
+           breakouts with the trend, 2 daily sigma, 40 days (default) research  0.585  0.585        -0.059   -0.400
+           breakouts with the trend, 2 daily sigma, 40 days (default)  holdout  0.612  0.612         0.194    0.552
+                               breakouts, 2 sigma x sqrt(10), 60 days research  0.450  0.450        -0.051   -0.304
+                               breakouts, 2 sigma x sqrt(10), 60 days  holdout  0.530  0.530        -0.310   -0.804
+                breakouts with the trend, 2 sigma x sqrt(10), 60 days research  0.751  0.751        -0.051   -0.396
+                breakouts with the trend, 2 sigma x sqrt(10), 60 days  holdout  0.796  0.796         0.011    0.043
+                              breakouts, 2 sigma x sqrt(20), 120 days research  0.555  0.555         0.057    0.352
+                              breakouts, 2 sigma x sqrt(20), 120 days  holdout  0.715  0.715        -0.156   -0.520
+               breakouts with the trend, 2 sigma x sqrt(20), 120 days research  0.787  0.787        -0.046   -0.392
+               breakouts with the trend, 2 sigma x sqrt(20), 120 days  holdout  0.852  0.852         0.030    0.136
+               breakouts, stop 2 sigma x sqrt(10), no target, 60 days research  0.474  0.474         0.021    0.129
+               breakouts, stop 2 sigma x sqrt(10), no target, 60 days  holdout  0.571  0.571        -0.356   -0.999
+breakouts with the trend, stop 2 sigma x sqrt(10), no target, 60 days research  0.753  0.753         0.026    0.213
+breakouts with the trend, stop 2 sigma x sqrt(10), no target, 60 days  holdout  0.805  0.805        -0.009   -0.035
+
+= ROLL HANDLING DEMO (synthetic C1/C2) =
+roll dates: 238 (expiry calendar)
+heuristic (control): precision 31%, recall 27%; max divergence 37x median move -> dates MUST come from the calendar
+gaps: median +1.81%, range [-1.28%, +1.87%]; min Panama price 180.44
+Donchian(40) signals on roll days: raw splice 8.9% vs Panama 3.3% (base rate 4.8%) - the excess is windfall (Kaufman p. 912)
+
+Results saved to: results/
+Files: fig1-fig8 (.png), success_cloud.csv, basis_thesis.csv, time_budget.csv, portfolio_clock.csv, pbo_log.csv, holdout.csv

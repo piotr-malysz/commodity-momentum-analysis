@@ -25,6 +25,10 @@ except ImportError:
     yf = None
 
 USE_SYNTHETIC = False
+# "sepp": 27 commodity futures, back-adjusted Bloomberg generic first contracts from a pinned, checksummed file
+# (1990-2026, runs anywhere). "yahoo-eia": the original 8-market panel with Yahoo OHLC spreads and EIA Contract 1/2,
+# which is needed for the term-structure (carry) test but ends on 2024-04-05.
+DATA_SOURCE = "sepp"
 
 YAHOO_SYMBOLS = {
     "gold": "GC=F", "silver": "SI=F", "copper": "HG=F",
@@ -44,6 +48,33 @@ SEPP_URL = ("https://raw.githubusercontent.com/ArturSepp/TrendFollowingSystems/"
             "6d886c6aa755ab28354ff99d95e2ed6f3ba872b6/src/trendfollowing/"
             "resources/futures/tf_system_data_prices.csv")
 SEPP_SHA256 = ("454c0292dea4d817526042ff10db9e7b35b6c5c1ebb210f97ca97a449a739ace")
+# name: (column in the Sepp file, sector)
+SEPP_UNIVERSE = {
+    "wti_crude": ("CL1 Comdty", "energy"), "brent_crude": ("CO1 Comdty", "energy"),
+    "heating_oil": ("HO1 Comdty", "energy"), "gasoil": ("QS1 Comdty", "energy"),
+    "natural_gas": ("NG1 Comdty", "energy"),
+    "gold": ("GC1 Comdty", "metals"), "silver": ("SI1 Comdty", "metals"),
+    "platinum": ("PL1 Comdty", "metals"), "palladium": ("PA1 Comdty", "metals"),
+    "copper": ("HG1 Comdty", "metals"),
+    "corn": ("C 1 Comdty", "grains"), "wheat": ("W 1 Comdty", "grains"),
+    "kc_wheat": ("KW1 Comdty", "grains"), "spring_wheat": ("MWE1 Comdty", "grains"),
+    "soybeans": ("S 1 Comdty", "grains"), "soymeal": ("SM1 Comdty", "grains"),
+    "soyoil": ("BO1 Comdty", "grains"), "canola": ("RS1 Comdty", "grains"),
+    "sugar": ("SB1 Comdty", "softs"), "white_sugar": ("QW1 Comdty", "softs"),
+    "coffee": ("KC1 Comdty", "softs"), "cocoa": ("CC1 Comdty", "softs"),
+    "london_cocoa": ("QC1 Comdty", "softs"), "cotton": ("CT1 Comdty", "softs"),
+    "live_cattle": ("LC1 Comdty", "livestock"), "lean_hogs": ("LH1 Comdty", "livestock"),
+    "feeder_cattle": ("FC1 Comdty", "livestock"),
+}
+# Assumed round-trip cost (spread + commission) in basis points of price, by sector. The file has closes only, so
+# the Corwin-Schultz estimator cannot be used; results are also reported at 2x and 4x these costs.
+SECTOR_COST_BPS = {"energy": 6.0, "metals": 6.0, "grains": 8.0, "softs": 10.0, "livestock": 8.0}
+COST_MULT = 1.0
+# Slow trend for the turning-point context (Goulding, Harvey and Mazzoleni 2023): a breakout "with" the trend
+# points the same way as the 12-month price change at the signal, "against" it is a possible turning point.
+TREND_WIN = 252
+# Third key of the success map: "carry" when markets have a C1/C2 basis, otherwise "trend". Set in main().
+CONTEXT = "carry"
 EIA_MARKETS: dict[str, dict] = {
     "wti_crude": {"c1": "pet/RCLC1", "c2": "pet/RCLC2",
                   "rule": "CL", "ohlc": "CL=F"},
@@ -562,6 +593,36 @@ def _add_diff_market(acc: dict, name: str, c1: pd.Series, c2: pd.Series,
               "(no front OHLC)")
 
 
+def prepare_panel_sepp() -> dict:
+    """All markets in log mode on back-adjusted generic contracts; constant sector costs; no basis."""
+    adjusted = fetch_adjusted_closes()
+    print("Back-adjusted generic futures (Bloomberg, via ArturSepp/TrendFollowingSystems, pinned commit, "
+          "SHA-256 checked)")
+    lvl, cost, sector = {}, {}, {}
+    for name, (col, sec) in SEPP_UNIVERSE.items():
+        if col not in adjusted.columns:
+            print(f"  SKIPPED {name}: {col} not in the file")
+            continue
+        close = adjusted[col].dropna()
+        close = close[close > 0]
+        lvl[name] = np.log(close)
+        cost[name] = pd.Series(COST_MULT * SECTOR_COST_BPS[sec] / 1e4, index=close.index)
+        sector[name] = sec
+    lvl = pd.DataFrame(lvl).dropna(how="all")
+    if COMMON_WINDOW:
+        start = max(lvl[c].first_valid_index() for c in lvl.columns)
+        end = min(lvl[c].last_valid_index() for c in lvl.columns)
+        lvl = lvl.loc[start:end]
+        print(f"Common panel window: {start.date()} .. {end.date()} ({lvl.shape[1]} markets)")
+    idx = lvl.index
+    empty = pd.DataFrame(index=idx)
+    return {"lvl": lvl, "cost": pd.DataFrame(cost).reindex(idx),
+            "basis": pd.DataFrame(np.nan, index=idx, columns=lvl.columns),
+            "mode": {c: "log" for c in lvl.columns}, "true_spread": None,
+            "high": empty, "low": empty, "close_raw": empty,
+            "gap_flags": None, "eia_raw": {}, "sector": sector}
+
+
 def prepare_panel_real() -> dict:
     acc = {"lvl": {}, "cost": {}, "basis": {}, "mode": {}, "eia_raw": {}}
     hi, lo, cl = {}, {}, {}
@@ -827,11 +888,19 @@ def _carry(basis_t0: float, side: int) -> str:
     return "opposed"
 
 
+def _trend(slow0: float, side: int) -> str:
+    if not np.isfinite(slow0) or slow0 == 0:
+        return "none"
+    return "with" if np.sign(slow0) == side else "against"
+
+
 def _attach_features(ev: pd.DataFrame, mkt: str, vol_ter: pd.Series,
                      corr_ter: pd.Series, cost: pd.Series,
-                     basis: pd.Series) -> pd.DataFrame:
+                     basis: pd.Series, slow: pd.Series | None = None,
+                     sector: str = "") -> pd.DataFrame:
     ev = ev.copy()
     ev["market"] = mkt
+    ev["sector"] = sector
     known = ev["t_sig"] if "t_sig" in ev else ev["t0"]
     ev["vol_ter"] = vol_ter.reindex(known).values
     ev["corr_ter"] = corr_ter.reindex(known).values
@@ -841,6 +910,9 @@ def _attach_features(ev: pd.DataFrame, mkt: str, vol_ter: pd.Series,
     ev["basis_state"] = np.where(np.isnan(b0), "none",
                                  np.where(b0 >= 0, "contango", "backwardation"))
     ev["carry"] = [_carry(b, s) for b, s in zip(b0, ev["side"])]
+    s0 = (slow.reindex(known).values if slow is not None
+          else np.full(len(ev), np.nan))
+    ev["trend"] = [_trend(x, sd) for x, sd in zip(s0, ev["side"])]
     return ev
 
 
@@ -887,12 +959,14 @@ def build_events(panel: dict) -> pd.DataFrame:
             ev["weight"] = avg_uniqueness(s.index, ev).values
             ev["window"] = n
             ev = _attach_features(ev, mkt, vol_ter, corr_ter_all,
-                                  cost[mkt], basis[mkt])
+                                  cost[mkt], basis[mkt], s.diff(TREND_WIN),
+                                  panel.get("sector", {}).get(mkt, ""))
             rows.append(ev)
     return _finalize(rows)
 
 
-def sequential_events(panel: dict, n: int = BAND_WINDOW) -> pd.DataFrame:
+def sequential_events(panel: dict, n: int = BAND_WINDOW, pt: float = PT_MULT, sl: float = SL_MULT,
+                      h: int = H_VERT) -> pd.DataFrame:
     lvl, cost, basis = panel["lvl"], panel["cost"], panel["basis"]
     corr_ter_all = corr_tercile(panel)
     rows = []
@@ -900,7 +974,7 @@ def sequential_events(panel: dict, n: int = BAND_WINDOW) -> pd.DataFrame:
         s = lvl[mkt].dropna()
         trgt = get_daily_vol(s)
         vol_ter = tercile_vs_past(_relative_vol(panel, mkt, trgt))
-        ev = apply_triple_barrier(s, donchian_events(s, n), trgt)
+        ev = apply_triple_barrier(s, donchian_events(s, n), trgt, pt, sl, h)
         if ev.empty:
             continue
         keep, busy = [], pd.Timestamp.min
@@ -911,7 +985,8 @@ def sequential_events(panel: dict, n: int = BAND_WINDOW) -> pd.DataFrame:
         ev = pd.DataFrame(keep).reset_index(drop=True)
         ev["weight"] = avg_uniqueness(s.index, ev).values
         ev = _attach_features(ev, mkt, vol_ter, corr_ter_all,
-                              cost[mkt], basis[mkt])
+                              cost[mkt], basis[mkt], s.diff(TREND_WIN),
+                              panel.get("sector", {}).get(mkt, ""))
         rows.append(ev)
     return _finalize(rows)
 
@@ -975,8 +1050,8 @@ def _group_stats(g: pd.DataFrame) -> tuple[float, float, float, float]:
 
 def _bucket_stats(train: pd.DataFrame) -> tuple[dict, dict, dict, tuple]:
     d3 = {k: _group_stats(g)
-          for k, g in train.groupby(["vol_ter", "corr_ter", "carry"])}
-    d2 = {k: _group_stats(g) for k, g in train.groupby(["vol_ter", "carry"])}
+          for k, g in train.groupby(["vol_ter", "corr_ter", CONTEXT])}
+    d2 = {k: _group_stats(g) for k, g in train.groupby(["vol_ter", CONTEXT])}
     d1 = {k: _group_stats(g) for k, g in train.groupby("vol_ter")}
     return d3, d2, d1, _group_stats(train)
 
@@ -1004,7 +1079,7 @@ def _oof_bucket_p(train: pd.DataFrame, k_inner: int = K_INNER) -> pd.Series:
             continue
         st = _bucket_stats(fit)
         out.loc[te.index] = [_bucket_lookup(st, vt, ct, c)[0] for vt, ct, c
-                             in zip(te["vol_ter"], te["corr_ter"], te["carry"])]
+                             in zip(te["vol_ter"], te["corr_ter"], te[CONTEXT])]
     return out.reindex(train.index)
 
 
@@ -1075,7 +1150,7 @@ def calibration_oos(panel: dict, ev: pd.DataFrame, out_dir: Path,
         return
     h = int(pct_emb * len(panel["lvl"]))
 
-    ys, p_raw_l, p_cal_l, wts = [], [], [], []
+    ys, p_raw_l, p_cal_l, p_base_l, wts, when = [], [], [], [], [], []
     for block in np.array_split(np.arange(T), k_folds):
         te_ev = ev_s.iloc[block]
         t_start, t_end = te_ev["t0"].min(), te_ev["t0"].max()
@@ -1085,20 +1160,32 @@ def calibration_oos(panel: dict, ev: pd.DataFrame, out_dir: Path,
             continue
         maps = fit_bucket_maps(train)
         res = te_ev.apply(lambda r: maps(
-            int(r["vol_ter"]), int(r["corr_ter"]), r["carry"]), axis=1)
+            int(r["vol_ter"]), int(r["corr_ter"]), r[CONTEXT]), axis=1)
         p_raw_l.extend(res.map(lambda t: t[0]))
         p_cal_l.extend(res.map(lambda t: t[3]))
+        # no-information benchmark: the weighted success rate of the same training events
+        base = float(np.sum(train["weight"] * train["success"]) / train["weight"].sum())
+        p_base_l.extend([base] * len(te_ev))
         ys.extend(te_ev["success"].values)
         wts.extend(te_ev["weight"].values)
+        when.extend(te_ev["t0"].values)
 
     y = np.array(ys)
     p_raw, p_cal, w = np.array(p_raw_l), np.array(p_cal_l), np.array(wts)
+    p_base = np.array(p_base_l)
     if len(y) < 10:
         print("\n[CALIBRATION] too few OOS pairs - skipping.")
         return
     ll_raw, ll_cal = _log_loss_w(y, p_raw, w), _log_loss_w(y, p_cal, w)
     br_raw, br_cal = _brier_w(y, p_raw, w), _brier_w(y, p_cal, w)
+    ll_base = _log_loss_w(y, p_base, w)
+    gain = conditioning_gain(y, p_base, p_cal, w, pd.DatetimeIndex(when))
     print("\n--- [CALIBRATION] OOS validation (Purged K-Fold + embargo) ---")
+    print(f"log-loss of the base rate (no conditioning): {ll_base:.4f}; calibrated success map {ll_cal:.4f}; "
+          f"gain {gain['gain_pct']:+.3f}% [95% block bootstrap {gain['low_pct']:+.3f}%, {gain['high_pct']:+.3f}%]")
+    pd.DataFrame([{"context": CONTEXT, "events": len(y), "logloss_base_rate": ll_base, "logloss_raw": ll_raw,
+                   "logloss_calibrated": ll_cal, "brier_raw": br_raw, "brier_calibrated": br_cal, **gain}]
+                 ).to_csv(out_dir / "calibration.csv", index=False)
     print(f"log-loss (AFML 9.4): raw {ll_raw:.4f} -> calibrated "
           f"{ll_cal:.4f}  (change {ll_cal - ll_raw:+.4f})")
     print(f"Brier:               raw {br_raw:.4f} -> calibrated "
@@ -1134,6 +1221,31 @@ def calibration_oos(panel: dict, ev: pd.DataFrame, out_dir: Path,
     fig.tight_layout()
     fig.savefig(out_dir / "fig8_calibration.png", dpi=150)
     plt.close(fig)
+
+
+def conditioning_gain(y: np.ndarray, p_base: np.ndarray, p_model: np.ndarray, w: np.ndarray,
+                      when: pd.DatetimeIndex, n_boot: int = N_BOOT, seed: int = SEED) -> dict:
+    """Weighted log-loss gain of the success map over the base rate, in percent, with a 95% interval from a
+    bootstrap of whole calendar quarters (same-day breakouts in correlated markets are not independent)."""
+    eps = 1e-15
+
+    def ll(p):
+        p = np.clip(p, eps, 1 - eps)
+        return -(y * np.log(p) + (1 - y) * np.log(1 - p))
+
+    l0, l1 = ll(p_base) * w, ll(p_model) * w
+    q = pd.PeriodIndex(when, freq="Q")
+    groups = pd.DataFrame({"q": q, "l0": l0, "l1": l1, "w": w}).groupby("q")[["l0", "l1", "w"]].sum()
+    point = 100.0 * (1.0 - groups["l1"].sum() / groups["l0"].sum())
+    rng = np.random.default_rng(seed)
+    arr = groups.to_numpy()
+    boots = []
+    for _ in range(n_boot):
+        pick = arr[rng.integers(0, len(arr), len(arr))]
+        boots.append(100.0 * (1.0 - pick[:, 1].sum() / pick[:, 0].sum()))
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return {"gain_pct": float(point), "low_pct": float(lo), "high_pct": float(hi),
+            "p_no_gain": float(np.mean(np.array(boots) <= 0))}
 
 
 def _phi(x: float) -> float:
@@ -1237,7 +1349,7 @@ def cpcv_sharpe_paths(panel: dict, strat_ev: pd.DataFrame,
                 flows4 = (zero, zero, zero, zero)
             else:
                 pmb = in_blk.apply(lambda r: maps(
-                    int(r["vol_ter"]), int(r["corr_ter"]), r["carry"]), axis=1)
+                    int(r["vol_ter"]), int(r["corr_ter"]), r[CONTEXT]), axis=1)
                 p_hat = pmb.map(lambda t: t[0])
                 p_cal = pmb.map(lambda t: t[3])
                 m_filter = (p_hat >= p_min).astype(float)
@@ -1640,6 +1752,199 @@ def audit_real_rolls(panel: dict, out_dir: Path) -> None:
                                     "before expiry)")
 
 
+COST_MULTS = (0.0, 1.0, 2.0, 4.0)
+
+
+def _signal_portfolio(lvl: pd.DataFrame, cost: pd.DataFrame, signal: pd.DataFrame, mult: float) -> pd.Series:
+    """Daily P&L of an equal-risk portfolio: each market holds signal/sigma (signal known at the previous close),
+    pays half its round-trip cost per unit of signal traded; the portfolio averages the markets with a position."""
+    ret = panel_returns(lvl)
+    vol = ret.ewm(span=SPAN_VOL, min_periods=SPAN_VOL).std().shift(1)
+    sig = signal.shift(1)
+    pos = sig / vol
+    trade = sig.diff().abs().fillna(sig.abs())
+    pnl = pos * ret - mult * trade * cost.reindex(lvl.index) / 2.0 / vol
+    live = pnl.notna() & sig.ne(0)
+    return pnl.where(live).mean(axis=1).dropna()
+
+
+def benchmark_portfolios(panel: dict, start: pd.Timestamp | None, out_dir: Path) -> pd.DataFrame:
+    """Time-series momentum (Moskowitz, Ooi and Pedersen 2012: sign of the 12-month change), an always-in Donchian
+    rule and the triple-barrier breakout trades of layer B, net of costs at 0x, 1x, 2x and 4x the assumed level."""
+    lvl, cost = panel["lvl"], panel["cost"]
+    tsmom = np.sign(lvl.diff(TREND_WIN))
+    hi = lvl.rolling(BAND_WINDOW).max().shift(1)
+    lo = lvl.rolling(BAND_WINDOW).min().shift(1)
+    donch = pd.DataFrame(np.select([lvl > hi, lvl < lo], [1.0, -1.0], np.nan), index=lvl.index,
+                         columns=lvl.columns).ffill().fillna(0.0)
+    strat = sequential_events(panel)
+    periods = {"research": (lvl.index[0], start - pd.Timedelta(days=1) if start is not None else lvl.index[-1])}
+    if start is not None:
+        periods["holdout"] = (start, lvl.index[-1])
+    rows = []
+    for mult in COST_MULTS:
+        series = {
+            "TSMOM 12 months": _signal_portfolio(lvl, cost, tsmom, mult),
+            f"Donchian {BAND_WINDOW}, always in": _signal_portfolio(lvl, cost, donch, mult),
+            f"Donchian {BAND_WINDOW} breakouts, triple barrier": (
+                _daily_flows(lvl, strat.assign(cost=strat["cost"] * mult)).sum(axis=1) / lvl.shape[1]),
+        }
+        for name, x in series.items():
+            for period, (a, b) in periods.items():
+                part = x.loc[a:b]
+                rows.append({"strategy": name, "cost_mult": mult, "period": period,
+                             "start": part.index[0].date(), "end": part.index[-1].date(),
+                             "sharpe": annualized_sharpe(part)})
+    out = pd.DataFrame(rows)
+    out.to_csv(out_dir / "benchmarks.csv", index=False)
+    show = out.pivot_table(index=["strategy", "period"], columns="cost_mult", values="sharpe")
+    show.columns = [f"SR cost x{c:g}" for c in show.columns]
+    print("\n--- [BENCHMARKS] Sharpe of simple trend rules (equal risk per market) ---")
+    print(show.to_string(float_format=lambda v: f"{v: .3f}"))
+    return out
+
+
+# Barrier designs for the breakout trades (layer B). The default barriers sit 2 daily sigmas away, so trades end
+# after about a week although a 40-day breakout is a bet on a trend of months. The other designs scale the barriers
+# with the square root of a holding horizon, and the last one has no profit target (trend style: cut losses, let
+# winners run to the time limit). All of them are reported; none is chosen on the holdout.
+BARRIER_DESIGNS = {
+    "2 daily sigma, 40 days (default)": (PT_MULT, SL_MULT, H_VERT),
+    "2 sigma x sqrt(10), 60 days": (2.0 * math.sqrt(10), 2.0 * math.sqrt(10), 60),
+    "2 sigma x sqrt(20), 120 days": (2.0 * math.sqrt(20), 2.0 * math.sqrt(20), 120),
+    "stop 2 sigma x sqrt(10), no target, 60 days": (1e9, 2.0 * math.sqrt(10), 60),
+}
+
+
+def barrier_designs(panel: dict, start: pd.Timestamp | None, out_dir: Path) -> pd.DataFrame:
+    """Sharpe of the breakout trades for each barrier design, all breakouts and only those with the 12-month trend,
+    in the research window and the holdout, at 1x and 2x the assumed costs."""
+    lvl = panel["lvl"]
+    end_research = start - pd.Timedelta(days=1) if start is not None else lvl.index[-1]
+    rows = []
+    for name, (pt, sl, h) in BARRIER_DESIGNS.items():
+        ev = sequential_events(panel, BAND_WINDOW, pt, sl, h)
+        for subset, part in (("all breakouts", ev), ("with the 12-month trend", ev[ev["trend"] == "with"])):
+            for mult in (1.0, 2.0):
+                flows = _daily_flows(lvl, part.assign(cost=part["cost"] * mult)).sum(axis=1) / lvl.shape[1]
+                row = {"design": name, "trades": subset, "cost_mult": mult, "events": len(part),
+                       "mean_days": float(part["dur"].mean()),
+                       "share_time_limit": float((part["barrier"] == "V").mean()),
+                       "sharpe_research": annualized_sharpe(flows.loc[:end_research])}
+                if start is not None:
+                    row["sharpe_holdout"] = annualized_sharpe(flows.loc[start:])
+                rows.append(row)
+    out = pd.DataFrame(rows)
+    out.to_csv(out_dir / "barrier_designs.csv", index=False)
+    print("\n--- [BARRIERS] Breakout trades by barrier design (Donchian "
+          f"{BAND_WINDOW}, equal risk per market) ---")
+    print(out.to_string(index=False, float_format=lambda v: f"{v: .3f}"))
+    return out
+
+
+def ols_alpha(y: pd.Series, x: pd.Series, lags: int = 20) -> dict:
+    """Regression y = a + b x + e with Newey-West errors; both series scaled to unit volatility first, so the
+    alpha is an annualized Sharpe ratio of the part of y that x does not explain."""
+    d = pd.concat([y, x], axis=1).dropna()
+    yy, xx = (d.iloc[:, 0] / d.iloc[:, 0].std()).to_numpy(), (d.iloc[:, 1] / d.iloc[:, 1].std()).to_numpy()
+    X = np.column_stack([np.ones(len(xx)), xx])
+    beta, *_ = np.linalg.lstsq(X, yy, rcond=None)
+    e = yy - X @ beta
+    Xe = X * e[:, None]
+    S = Xe.T @ Xe
+    for k in range(1, lags + 1):
+        w = 1.0 - k / (lags + 1.0)
+        G = Xe[k:].T @ Xe[:-k]
+        S += w * (G + G.T)
+    XtX_inv = np.linalg.inv(X.T @ X)
+    se = np.sqrt(np.diag(XtX_inv @ S @ XtX_inv))
+    return {"corr": float(np.corrcoef(yy, xx)[0, 1]), "beta": float(beta[1]),
+            "alpha_sharpe": float(beta[0] * math.sqrt(252)), "alpha_t": float(beta[0] / se[0])}
+
+
+def alpha_vs_tsmom(panel: dict, start: pd.Timestamp | None, out_dir: Path) -> pd.DataFrame:
+    """Do breakouts add anything to 12-month time-series momentum? Correlation and Newey-West alpha of each
+    breakout portfolio on the TSMOM portfolio, research window and holdout, at the assumed costs."""
+    lvl, cost = panel["lvl"], panel["cost"]
+    tsmom = _signal_portfolio(lvl, cost, np.sign(lvl.diff(TREND_WIN)), 1.0)
+    hi = lvl.rolling(BAND_WINDOW).max().shift(1)
+    lo = lvl.rolling(BAND_WINDOW).min().shift(1)
+    donch = pd.DataFrame(np.select([lvl > hi, lvl < lo], [1.0, -1.0], np.nan), index=lvl.index,
+                         columns=lvl.columns).ffill().fillna(0.0)
+    series = {f"Donchian {BAND_WINDOW}, always in": _signal_portfolio(lvl, cost, donch, 1.0)}
+    for name, (pt, sl, h) in BARRIER_DESIGNS.items():
+        ev = sequential_events(panel, BAND_WINDOW, pt, sl, h)
+        series[f"breakouts, {name}"] = _daily_flows(lvl, ev).sum(axis=1) / lvl.shape[1]
+        ev = ev[ev["trend"] == "with"]
+        series[f"breakouts with the trend, {name}"] = _daily_flows(lvl, ev).sum(axis=1) / lvl.shape[1]
+    periods = {"research": (lvl.index[0], start - pd.Timedelta(days=1) if start is not None else lvl.index[-1])}
+    if start is not None:
+        periods["holdout"] = (start, lvl.index[-1])
+    rows = []
+    for name, x in series.items():
+        for period, (a, b) in periods.items():
+            rows.append({"strategy": name, "period": period, **ols_alpha(x.loc[a:b], tsmom.loc[a:b])})
+    out = pd.DataFrame(rows)
+    out.to_csv(out_dir / "alpha_vs_tsmom.csv", index=False)
+    print("\n--- [ALPHA] Breakout portfolios regressed on 12-month TSMOM (unit volatility, Newey-West) ---")
+    print(out.to_string(index=False, float_format=lambda v: f"{v: .3f}"))
+    return out
+
+
+def fig_summary(res_dir: Path, path: Path) -> None:
+    """Left: success rate of breakouts with and against the 12-month trend, research window and holdout, with
+    block-bootstrap intervals. Right: Sharpe ratios after the assumed costs."""
+    research = pd.read_csv(res_dir / "trend_overall.csv").set_index("trend")
+    hold = pd.read_csv(res_dir / "holdout_trend.csv").set_index("trend")
+    bench = pd.read_csv(res_dir / "benchmarks.csv")
+    bench = bench[bench["cost_mult"] == 1.0]
+    bars = pd.read_csv(res_dir / "barrier_designs.csv")
+    bars = bars[(bars["cost_mult"] == 1.0)]
+    rows = [("TSMOM 12 months", bench[bench["strategy"] == "TSMOM 12 months"]),
+            ("Donchian 40, always in", bench[bench["strategy"].str.contains("always in")]),
+            ("breakouts, 2-sigma barriers", bench[bench["strategy"].str.contains("triple barrier")])]
+    wide = bars[(bars["design"] == "2 sigma x sqrt(20), 120 days") & (bars["trades"] == "with the 12-month trend")]
+    sharpe = {name: (float(t.loc[t["period"] == "research", "sharpe"].iloc[0]),
+                     float(t.loc[t["period"] == "holdout", "sharpe"].iloc[0])) for name, t in rows}
+    sharpe["breakouts with the trend,\nwide barriers"] = (float(wide["sharpe_research"].iloc[0]),
+                                                         float(wide["sharpe_holdout"].iloc[0]))
+    c_res, c_hold, ink, grid = "#2f6fae", "#c2571a", "#1f2933", "#e4e7eb"
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), gridspec_kw={"width_ratios": [1, 1.6]})
+    ax = axes[0]
+    for k, (tab, color, label) in enumerate(((research, c_res, "1990-2021 (research)"),
+                                              (hold, c_hold, "2021-2026 (holdout)"))):
+        for j, tr in enumerate(("with", "against")):
+            if tr not in tab.index:
+                continue
+            p, lo, hi = (100 * tab.loc[tr, c] for c in ("P_success_w", "P_boot_low", "P_boot_high"))
+            x = j + (k - 0.5) * 0.3
+            ax.bar(x, p - 40, bottom=40, width=0.26, color=color, label=label if j == 0 else None)
+            ax.errorbar(x, p, yerr=[[p - lo], [hi - p]], color=ink, lw=1, capsize=3)
+    ax.axhline(50, color=ink, lw=0.8, ls="--")
+    ax.set_xticks([0, 1], ["breakout with\nthe 12-month trend", "breakout against\nthe 12-month trend"])
+    ax.set_ylim(40, 60)
+    ax.set_ylabel("trades with a positive net result (%)")
+    ax.legend(frameon=False, fontsize=8, loc="upper right")
+    ax = axes[1]
+    names = list(sharpe)
+    y = np.arange(len(names))
+    ax.barh(y - 0.17, [sharpe[n][0] for n in names], height=0.3, color=c_res, label="1990-2021 (research)")
+    ax.barh(y + 0.17, [sharpe[n][1] for n in names], height=0.3, color=c_hold, label="2021-2026 (holdout)")
+    ax.set_yticks(y, names)
+    ax.invert_yaxis()
+    ax.axvline(0, color=ink, lw=0.8)
+    ax.set_xlabel("Sharpe ratio after assumed costs (equal risk per market)")
+    ax.legend(frameon=False, fontsize=8, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2)
+    for a in axes:
+        a.grid(axis="y" if a is axes[0] else "x", color=grid, lw=0.6)
+        a.set_axisbelow(True)
+        for side in ("top", "right"):
+            a.spines[side].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 def split_holdout(panel: dict, frac: float = HOLDOUT_FRAC
                   ) -> tuple[dict, pd.Timestamp | None]:
     if frac <= 0:
@@ -1665,7 +1970,7 @@ def holdout_evaluation(panel: dict, start: pd.Timestamp, out_dir: Path) -> None:
         return
     maps = fit_bucket_maps(train)
     pm = [maps(int(v), int(c), k) for v, c, k
-          in zip(test["vol_ter"], test["corr_ter"], test["carry"])]
+          in zip(test["vol_ter"], test["corr_ter"], test[CONTEXT])]
     sizes = {
         "base": np.ones(len(test)),
         "filter": np.array([float(t[0] >= P_MIN) for t in pm]),
@@ -1687,6 +1992,12 @@ def holdout_evaluation(panel: dict, start: pd.Timestamp, out_dir: Path) -> None:
           f"holdout; applied to {len(test)} holdout events")
     print(res.to_string(index=False, float_format=lambda x: f"{x: .3f}"))
     ev_a = build_events(panel)
+    hold_t = ev_a[(ev_a["t0"] >= start) & (ev_a["trend"] != "none")]
+    if len(hold_t):
+        tab_t = bucket_table_w(hold_t, ["trend"])
+        tab_t.to_csv(out_dir / "holdout_trend.csv", index=False)
+        print("\n--- holdout replication of the turning-point split (layer A) ---")
+        print(tab_t.to_string(index=False, float_format=lambda x: f"{x: .4f}"))
     hold_a = ev_a[(ev_a["t0"] >= start) & (ev_a["carry"] != "none")]
     if len(hold_a):
         print("\n--- holdout replication of the carry thesis (layer A, markets "
@@ -1697,16 +2008,38 @@ def holdout_evaluation(panel: dict, start: pd.Timestamp, out_dir: Path) -> None:
           "into in-sample data)")
 
 
+class _Tee:
+    """Writes everything printed to the console also to results/run_log.txt."""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, text):
+        for st in self.streams:
+            st.write(text)
+
+    def flush(self):
+        for st in self.streams:
+            st.flush()
+
+
 def main() -> None:
-    global USE_SYNTHETIC, YAHOO_CACHE_DAYS, EIA_CACHE_DAYS
+    global USE_SYNTHETIC, YAHOO_CACHE_DAYS, EIA_CACHE_DAYS, DATA_SOURCE, CONTEXT
     ap = argparse.ArgumentParser(
         description="Momentum success cloud for commodity futures")
     ap.add_argument("--synthetic", action="store_true",
                     help="use synthetic data (mechanics validation)")
+    ap.add_argument("--source", choices=["sepp", "yahoo-eia"], default=DATA_SOURCE,
+                    help="sepp: 27 back-adjusted commodity futures 1990-2026 (default); yahoo-eia: the 8-market "
+                         "panel with EIA Contract 1/2 for the carry test (ends 2024-04-05)")
     ap.add_argument("--refresh-data", action="store_true",
                     help="download Yahoo and EIA files again instead of "
                          "reusing the snapshots in data/")
     cli = ap.parse_args()
+    DATA_SOURCE = cli.source
+    log_file = open(OUT / "run_log.txt", "w")
+    import sys
+    sys.stdout = _Tee(sys.__stdout__, log_file)
     if cli.synthetic:
         USE_SYNTHETIC = True
     if cli.refresh_data:
@@ -1715,17 +2048,22 @@ def main() -> None:
     if USE_SYNTHETIC:
         print("SYNTHETIC DATA (mechanics validation; numbers are meaningless).")
         panel = prepare_panel_synth()
+    elif DATA_SOURCE == "sepp":
+        print("Real data: back-adjusted commodity futures (Sepp file)")
+        panel = prepare_panel_sepp()
     else:
         print("Downloading real data (Yahoo Finance + EIA)...")
         panel = prepare_panel_real()
+    CONTEXT = "carry" if any(t == "diff" for t in panel["mode"].values()) else "trend"
+    print(f"Third key of the success map: {CONTEXT}")
     lvl = panel["lvl"]
     n_ene = sum(1 for t in panel["mode"].values() if t == "diff")
     print(f"Panel: {lvl.shape[1]} markets ({lvl.shape[1]-n_ene} log + "
           f"{n_ene} energy/diff) x {lvl.shape[0]} days")
 
-    if not USE_SYNTHETIC:
+    if not USE_SYNTHETIC and DATA_SOURCE == "yahoo-eia":
         audit_real_rolls(panel, OUT)
-        if any(t == "log" for t in panel["mode"].values()):
+        if any(t == "log" for t in panel["mode"].values()) and not ADJUSTED_LEVELS:
             print("WARNING: 'log' markets from Yahoo (=F) are a front-month "
                   "splice WITHOUT roll adjustment - contango/backwardation\n"
                   " gaps leak into Donchian signals (especially live cattle "
@@ -1854,7 +2192,25 @@ def main() -> None:
                   "empirical evidence requires real EIA data)")
         fig_thesis(thesis_tab, OUT / "fig7_basis_thesis.png")
     else:
-        print("\nWARNING: no markets with a basis -> thesis table skipped.")
+        print("\nNo markets with a basis -> carry thesis not tested with this source.")
+
+    bucket_table_w(events[events["trend"] != "none"], ["trend"]).to_csv(OUT / "trend_overall.csv", index=False)
+    trend_tab = bucket_table_w(events[events["trend"] != "none"], ["trend", "side"])
+    trend_tab.to_csv(OUT / "trend_context.csv", index=False)
+    print("\n=== TURNING POINTS: P(success | breakout with or against the 12-month trend, side) ===")
+    print(trend_tab.to_string(index=False, float_format=lambda x: f"{x: .4f}"))
+    trend_vol = bucket_table_w(events[events["trend"] != "none"], ["trend", "vol_ter"])
+    trend_vol.to_csv(OUT / "trend_by_vol.csv", index=False)
+    print(trend_vol.to_string(index=False, float_format=lambda x: f"{x: .4f}"))
+    if events["sector"].ne("").any():
+        sec_tab = bucket_table_w(events, ["sector"])
+        sec_tab.to_csv(OUT / "success_by_sector.csv", index=False)
+        print("\n--- P(success) by sector ---")
+        print(sec_tab.to_string(index=False, float_format=lambda x: f"{x: .4f}"))
+    vol_tab = bucket_table_w(events, ["vol_ter"])
+    vol_tab.to_csv(OUT / "success_by_vol.csv", index=False)
+    print("\n--- P(success) by volatility regime, all windows ---")
+    print(vol_tab.to_string(index=False, float_format=lambda x: f"{x: .4f}"))
 
     calibration_oos(panel, events, OUT)
 
@@ -1891,9 +2247,14 @@ def main() -> None:
     pbo_cscv(panel, OUT)
     if holdout_start is not None:
         holdout_evaluation(full_panel, holdout_start, OUT)
+    benchmark_portfolios(full_panel, holdout_start, OUT)
+    barrier_designs(full_panel, holdout_start, OUT)
+    alpha_vs_tsmom(full_panel, holdout_start, OUT)
+    if holdout_start is not None:
+        fig_summary(OUT, OUT / "fig9_summary.png")
     demo_roll_handling(OUT)
 
-    print(f"\nResults saved to: {OUT.resolve()}")
+    print(f"\nResults saved to: {OUT}/")
     print("Files: fig1-fig8 (.png), success_cloud.csv, basis_thesis.csv, "
           "time_budget.csv, portfolio_clock.csv, pbo_log.csv, holdout.csv")
 
