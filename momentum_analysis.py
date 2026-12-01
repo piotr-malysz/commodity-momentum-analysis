@@ -1,3 +1,25 @@
+"""Conditional success of Donchian breakouts in commodity futures.
+
+Every fresh Donchian breakout is labelled with a triple barrier and its success is conditioned on the volatility
+regime, the cross-market correlation regime and a third context: the 12-month trend (default) or, with Contract 1/2
+data, the carry state. The tables are validated with the López de Prado (2018) toolkit and the breakout portfolios
+are compared with time-series momentum.
+
+Method and sources
+  Labels     triple barrier and uniqueness weights (AFML ch. 3-4); entry at the close after the signal.
+  Validation purged K-fold with embargo (AFML 7.4), CPCV paths (AFML 12.4), PBO by CSCV (Bailey, Borwein,
+             López de Prado and Zhu 2017), deflated Sharpe ratio (Bailey and López de Prado 2014), a 15% holdout.
+  Sizing     CDF bet sizing and discretisation (AFML 10.3, 10.5), fractional Kelly on the lower Wilson bound,
+             weighted Platt (1999) calibration fitted on out-of-fold predictions.
+  Costs      sector assumptions (default data) or the Corwin and Schultz (2012) spread with its overnight
+             adjustment (Yahoo/EIA data); every trading result is repeated at 0x, 2x and 4x costs.
+  Contexts   12-month trend (Moskowitz, Ooi and Pedersen 2012; Goulding, Harvey and Mazzoleni 2023),
+             carry (Miffre and Rallis 2007; Fuertes, Miffre and Rallis 2010).
+  Rolls      Panama back-adjustment of EIA Contract 1 on exchange expiry rules, audited against Contract 2.
+  Clock      variance clock by regime (directing process of Clark 1973, after Mantegna and Stanley 2000).
+
+Run `python momentum_analysis.py --help` for the data sources; results go to results/.
+"""
 from __future__ import annotations
 
 import argparse
@@ -357,6 +379,11 @@ def detect_rolls_heuristic(c1: pd.Series, c2: pd.Series,
 
 def build_panama(c1: pd.Series, c2: pd.Series, roll_dates: pd.DatetimeIndex
                  ) -> tuple[pd.Series, pd.Series]:
+    """Panama (difference) back-adjustment of a Contract 1 series.
+
+    At each roll date the gap C2 - C1 of the previous session is added to every earlier price, so the spliced series
+    has no jump at the roll and price differences equal the returns of the held contract. Levels keep USD units, which
+    is why these markets are run in difference mode. Returns the adjusted series and the gaps."""
     gaps = (c2.shift(1) - c1.shift(1)).reindex(roll_dates).dropna()
     adjust = pd.Series(0.0, index=c1.index)
     for t, g in gaps.items():
@@ -390,11 +417,18 @@ def fig_roll_audit(c1, adj, rolls, gaps, path: Path,
 
 
 def get_daily_vol(lvl: pd.Series, span: int = SPAN_VOL) -> pd.Series:
+    """Daily volatility of price changes, EWMA with the given span (AFML Snippet 3.1, on differences)."""
     return lvl.diff().ewm(span=span).std()
 
 
 def overnight_adjust(high: pd.Series, low: pd.Series,
                      close: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """Overnight adjustment of Corwin and Schultz (2012, pp. 6-7).
+
+    If yesterday's close lies outside today's [Low, High], today's whole range is shifted by the gap (down by
+    Low - Close_{t-1} after a gap up, up by Close_{t-1} - High after a gap down). The daily range is unchanged; only the
+    two-day range, which the gap would inflate, is corrected. The condition is on the position of the close, not on the
+    size of the gap."""
     pc = close.shift(1)
     gap_up = (low - pc).clip(lower=0.0)
     gap_dn = (pc - high).clip(lower=0.0)
@@ -408,6 +442,11 @@ def corwin_schultz_spread(high: pd.Series, low: pd.Series,
                           close: pd.Series | None = None,
                           window: int = CS_WINDOW, overnight: bool = True,
                           min_obs: int = CS_MIN_OBS) -> pd.Series:
+    """Corwin-Schultz (2012) bid-ask spread from daily highs and lows.
+
+    Two-day estimates with the overnight adjustment, negative ones set to zero (the authors' choice), averaged over
+    `window` sessions with at least `min_obs` valid days, and lagged one session so the cost is known at the trade.
+    The estimator builds on the high-low variance estimator of Parkinson (1980)."""
     if overnight and close is not None:
         high, low = overnight_adjust(high, low, close)
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -462,6 +501,7 @@ def overnight_validation(panel: dict) -> dict:
 
 
 def tercile_vs_past(series: pd.Series, rank_win: int = RANK_WIN) -> pd.Series:
+    """Tercile (0, 1, 2) of each value against the trailing `rank_win` sessions, using past data only."""
     q33 = series.rolling(rank_win).quantile(1 / 3).shift(1)
     q66 = series.rolling(rank_win).quantile(2 / 3).shift(1)
     ter = pd.Series(np.select([series <= q33, series <= q66], [0, 1], default=2),
@@ -477,6 +517,7 @@ def panel_returns(lvl: pd.DataFrame) -> pd.DataFrame:
 
 def avg_pairwise_corr(rets: pd.DataFrame, win: int = CORR_WIN,
                       min_frac: float = CORR_MIN_FRAC) -> pd.Series:
+    """Average off-diagonal correlation of daily returns across markets, rolling over `win` sessions."""
     def _mean_offdiag(m: pd.DataFrame) -> float:
         v = m.values.astype(float)
         k = v.shape[0]
@@ -756,6 +797,8 @@ def prepare_panel_real() -> dict:
 
 
 def donchian_events(close: pd.Series, n: int) -> pd.DataFrame:
+    """Fresh Donchian breakouts: the close makes a new n-session high (side +1) or low (side -1) that the previous
+    session did not."""
     hi = close.rolling(n).max().shift(1)
     lo = close.rolling(n).min().shift(1)
     up, dn = close > hi, close < lo
@@ -770,6 +813,11 @@ def donchian_events(close: pd.Series, n: int) -> pd.DataFrame:
 def apply_triple_barrier(lvl: pd.Series, signals: pd.DataFrame,
                          trgt: pd.Series, pt: float = PT_MULT,
                          sl: float = SL_MULT, h: int = H_VERT) -> pd.DataFrame:
+    """Triple-barrier labels (AFML 3.4, Snippet 3.2).
+
+    Profit-taking at +pt and stop-loss at -sl times the daily volatility known at the signal, and a vertical barrier
+    after h sessions. The trade enters ENTRY_LAG sessions after the signal close. Returns one row per event with the
+    exit time, the barrier hit and the gross result in price units."""
     idx, vals, n = lvl.index, lvl.values, len(lvl)
     pos = {t: i for i, t in enumerate(idx)}
     rows = []
@@ -807,6 +855,7 @@ def apply_triple_barrier(lvl: pd.Series, signals: pd.DataFrame,
 
 
 def concurrency(index: pd.DatetimeIndex, ev: pd.DataFrame) -> pd.Series:
+    """Number of events whose holding period covers each session (AFML 4.3, Snippet 4.1)."""
     pos = {t: i for i, t in enumerate(index)}
     c = np.zeros(len(index))
     for _, r in ev.iterrows():
@@ -815,6 +864,7 @@ def concurrency(index: pd.DatetimeIndex, ev: pd.DataFrame) -> pd.Series:
 
 
 def avg_uniqueness(index: pd.DatetimeIndex, ev: pd.DataFrame) -> pd.Series:
+    """Average uniqueness of each event: mean of 1 / concurrency over its holding period (AFML 4.4, Snippet 4.2)."""
     cv = concurrency(index, ev).values
     pos = {t: i for i, t in enumerate(index)}
     w = np.empty(len(ev))
@@ -826,6 +876,7 @@ def avg_uniqueness(index: pd.DatetimeIndex, ev: pd.DataFrame) -> pd.Series:
 
 def sample_weight_return_attribution(lvl: pd.Series, ev: pd.DataFrame
                                      ) -> pd.Series:
+    """Sample weights by absolute return attributed over concurrency (AFML 4.6, Snippet 4.10), normalised to mean 1."""
     ret = lvl.diff()
     c = concurrency(lvl.index, ev)
     w = np.empty(len(ev))
@@ -837,6 +888,7 @@ def sample_weight_return_attribution(lvl: pd.Series, ev: pd.DataFrame
 
 
 def wilson_ci(k: float, n: float, z: float = 1.96) -> tuple[float, float]:
+    """Wilson score interval for k successes in n trials; n may be an effective sample size (Kish)."""
     if not np.isfinite(n) or n <= 0:
         return (np.nan, np.nan)
     p = k / n
@@ -847,6 +899,11 @@ def wilson_ci(k: float, n: float, z: float = 1.96) -> tuple[float, float]:
 
 
 def bucket_table_w(ev: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
+    """Uniqueness-weighted success table by `keys`.
+
+    N_eff is Kish's effective size, the Wilson interval assumes independent events, and the block-bootstrap columns
+    (calendar-quarter blocks) give the intervals that allow for overlapping events. Payoffs are in barrier-volatility
+    units, net of costs."""
     def _agg(g: pd.DataFrame) -> pd.Series:
         w, y, r = g["weight"].values, g["success"].values, g["net_ret"].values
         sw = w.sum()
@@ -869,6 +926,7 @@ def bucket_table_w(ev: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
 
 
 def bh_qvalues(p: np.ndarray) -> np.ndarray:
+    """Benjamini-Hochberg (1995) q-values."""
     p = np.asarray(p, dtype=float)
     q = np.full_like(p, np.nan)
     ok = np.isfinite(p)
@@ -887,6 +945,10 @@ def bh_qvalues(p: np.ndarray) -> np.ndarray:
 
 def block_bootstrap(ev: pd.DataFrame, keys: list[str], n_boot: int = N_BOOT,
                     freq: str = BOOT_BLOCK, seed: int = SEED) -> pd.DataFrame:
+    """Calendar-block bootstrap of the weighted success rate and expectancy per group.
+
+    Resamples whole blocks (quarters by default) so that overlapping events and cross-market dependence stay together.
+    The p-value tests expectancy <= 0; q-values are Benjamini-Hochberg within the table."""
     grp = ev.groupby(keys).ngroup()
     w = ev["weight"].to_numpy(dtype=float)
     frame = pd.DataFrame({
@@ -918,6 +980,8 @@ def block_bootstrap(ev: pd.DataFrame, keys: list[str], n_boot: int = N_BOOT,
 
 
 def _carry(basis_t0: float, side: int) -> str:
+    """Carry context of a trade: long in backwardation or short in contango is 'aligned' with roll yield
+    (Miffre and Rallis 2007; Fuertes, Miffre and Rallis 2010), the opposite is 'opposed'."""
     if not np.isfinite(basis_t0):
         return "none"
     contango = basis_t0 >= 0
@@ -927,6 +991,8 @@ def _carry(basis_t0: float, side: int) -> str:
 
 
 def _trend(slow0: float, side: int) -> str:
+    """Trend context of a breakout: 'with' if its side matches the sign of the 12-month price change, 'against'
+    otherwise (the turning-point split of Goulding, Harvey and Mazzoleni 2023)."""
     if not np.isfinite(slow0) or slow0 == 0:
         return "none"
     return "with" if np.sign(slow0) == side else "against"
@@ -1032,6 +1098,8 @@ def sequential_events(panel: dict, n: int = BAND_WINDOW, pt: float = PT_MULT, sl
 def purge_mask(ev: pd.DataFrame, t_start, t_end, emb_end) -> pd.Series:
     # an event's information span starts at the signal (t_sig), one session
     # before the entry (t0), and ends at the exit (t1)
+    """Training events to drop for a test window: those that start, end or span inside it, plus an embargo after it
+    (AFML 7.4, Snippets 7.1-7.2)."""
     t_a = ev["t_sig"] if "t_sig" in ev else ev["t0"]
     c1 = (t_a >= t_start) & (t_a <= t_end)
     c2 = (ev["t1"] >= t_start) & (ev["t1"] <= t_end)
@@ -1048,6 +1116,11 @@ def _logit(p: float, eps: float = 1e-6) -> float:
 def fit_platt_weighted(logit_x: np.ndarray, y: np.ndarray, w: np.ndarray,
                        ridge: float = PLATT_RIDGE, iters: int = 50
                        ) -> tuple[float, float]:
+    """Weighted Platt (1999) calibration p' = sigmoid(a * logit(p) + b), fitted by Newton steps.
+
+    Weights are uniqueness. A small ridge pulls (a, b) toward the identity (1, 0) so thin training sets do not produce
+    extreme maps. Calibration is not part of AFML, which feeds raw probabilities to bet sizing; it is used here because
+    the CDF sizing rule is steep near 0 and 1."""
     prior = np.array([1.0, 0.0])
     sw = w.sum()
     if len(w) == 0 or sw <= 0 or len(np.unique(y)) < 2:
@@ -1104,6 +1177,7 @@ def _bucket_lookup(st: tuple, vt: int, ct: int, carry: str
 
 
 def _oof_bucket_p(train: pd.DataFrame, k_inner: int = K_INNER) -> pd.Series:
+    """Out-of-fold bucket probabilities on the training events, so the Platt fit never sees in-sample estimates."""
     tr = train.sort_values("t0")
     emb = (tr["t1"].max() - tr["t0"].min()) * PCT_EMBARGO
     out = pd.Series(np.nan, index=tr.index)
@@ -1122,6 +1196,9 @@ def _oof_bucket_p(train: pd.DataFrame, k_inner: int = K_INNER) -> pd.Series:
 
 
 def fit_bucket_maps(train: pd.DataFrame):
+    """Success map from training events: weighted success by (volatility, correlation, context), falling back to
+    (volatility, context), (volatility) and the global rate when a cell has fewer than MIN_BUCKET effective events.
+    Returns a lookup giving the raw p, the lower Wilson bound, the payoff ratio b and the calibrated p."""
     st = _bucket_stats(train)
     p_oof = _oof_bucket_p(train)
     ok = p_oof.notna().values
@@ -1291,6 +1368,8 @@ def _phi(x: float) -> float:
 
 
 def bet_size_cdf(p_hat: float) -> float:
+    """Bet size from a probability (AFML 10.3, Snippet 10.1): z = (p - 0.5) / sqrt(p(1 - p)), m = 2 Phi(z) - 1.
+    Meta-labeling: the side comes from the breakout, so p <= 0.5 means no position."""
     if not np.isfinite(p_hat) or p_hat <= 0.5:
         return 0.0
     p = min(p_hat, 1.0 - 1e-9)
@@ -1299,21 +1378,28 @@ def bet_size_cdf(p_hat: float) -> float:
 
 
 def bet_size_kelly(p_lo: float, b: float, frac: float = KELLY_FRAC) -> float:
+    """Fractional Kelly on the lower Wilson bound of p: f = frac * (p_lo - (1 - p_lo) / b), clipped to [0, 1]."""
     if not (np.isfinite(p_lo) and np.isfinite(b)) or b <= 0:
         return 0.0
     return float(np.clip(frac * (p_lo - (1.0 - p_lo) / b), 0.0, 1.0))
 
 
 def discrete_signal(m: float, step: float = STEP_SIZE) -> float:
+    """Bet size rounded to multiples of `step` (AFML 10.5, Snippet 10.3), which limits small rebalancing trades."""
     return float(np.clip(round(m / step) * step, 0.0, 1.0))
 
 
 def annualized_sharpe(x: pd.Series) -> float:
+    """Annualised Sharpe ratio of daily returns (252 sessions)."""
     s = float(x.std())
     return float(x.mean() / s * np.sqrt(252)) if s > 0 else np.nan
 
 
 def deflated_sharpe(returns: pd.DataFrame) -> dict:
+    """Deflated Sharpe ratio of the best of several trials (Bailey and López de Prado 2014).
+
+    The expected maximum Sharpe under the null comes from the variance of the trials' Sharpe ratios and the number of
+    trials; the test corrects for skewness and kurtosis of the best trial's returns. Daily units, reported annualised."""
     srs = (returns.mean() / returns.std(ddof=1)).replace(
         [np.inf, -np.inf], np.nan).dropna()
     n = len(srs)
@@ -1336,6 +1422,8 @@ def deflated_sharpe(returns: pd.DataFrame) -> dict:
 
 
 def _daily_flows(lvl: pd.DataFrame, ev: pd.DataFrame) -> pd.DataFrame:
+    """Daily P&L per market of a set of trades, each sized to unit risk (1 / daily volatility at entry), with the
+    round-trip cost charged on the first day."""
     idx = lvl.index
     pos = {t: i for i, t in enumerate(idx)}
     col = {c: j for j, c in enumerate(lvl.columns)}
@@ -1356,6 +1444,9 @@ def cpcv_sharpe_paths(panel: dict, strat_ev: pd.DataFrame,
                       N: int = N_GROUPS, k: int = K_TEST,
                       pct_emb: float = PCT_EMBARGO, p_min: float = P_MIN
                       ) -> tuple[pd.DataFrame, np.ndarray]:
+    """Combinatorial purged cross-validation (AFML 12.4): N_GROUPS groups, K_TEST test groups per split, giving
+    phi = C(N, k) * k / N backtest paths. In each split the success map is fitted on purged training events and four
+    sizing rules are applied to the test events; returns the Sharpe ratio of each rule on each path."""
     lvl = panel["lvl"]
     idx = lvl.index
     T = len(idx)
@@ -1464,6 +1555,8 @@ def pbo_lambdas(M: pd.DataFrame, S: int = S_PBO) -> tuple[np.ndarray, list, int]
 
 
 def pbo_cscv(panel: dict, out_dir: Path) -> tuple[np.ndarray, float]:
+    """Probability of backtest overfitting by CSCV (Bailey, Borwein, López de Prado and Zhu 2017; AFML 11.6) over
+    the Donchian windows in N_GRID, with the deflated Sharpe ratio of the best window. Appends a line to pbo_log.csv."""
     M = window_returns(panel)
     lam, winners, skipped = pbo_lambdas(M, S_PBO)
     if not len(lam):
@@ -1515,6 +1608,14 @@ def pbo_cscv(panel: dict, out_dir: Path) -> tuple[np.ndarray, float]:
 
 
 def operational_time_budget(panel: dict) -> pd.DataFrame:
+    """Share of each volatility regime in calendar time and in a variance clock.
+
+    The clock follows the idea of a directing process for operational time (Clark 1973, as presented by Mantegna and
+    Stanley 2000, pp. 63-64), with variance in place of volume because the strategy measures everything in volatility
+    units. With n_i days of regime i and variance sig2_i, its operational share is w_i = n_i * sig2_i / sum_k n_k * sig2_k
+    and its dilation w_i / u_i = sig2_i / mean variance, where u_i is the calendar share: in a regime with dilation 1.5
+    the strategy's risk accrues 1.5 times as fast as the calendar. Shares are computed per market and averaged, so price
+    units do not mix."""
     lvl = panel["lvl"]
     share_n = {0: 0.0, 1: 0.0, 2: 0.0}
     share_v = {0: 0.0, 1: 0.0, 2: 0.0}
@@ -1546,6 +1647,13 @@ def operational_time_budget(panel: dict) -> pd.DataFrame:
 
 def portfolio_clock_decomposition(panel: dict, eps: float = 1e-6
                                   ) -> pd.DataFrame:
+    """The same clock for an equal-risk portfolio, by cross-market correlation regime.
+
+    With volatility-scaled positions each market has unit variance, so the portfolio variance is proportional to
+    1 + (N - 1) * rho (the standard portfolio-variance identity, Markowitz 1952): the clock increment is
+    dOmega = 1 + (N - 1) * rho, and its covariance share is (N - 1) * rho / dOmega. Because the regimes are defined by the
+    same rho, the direction of the result is partly mechanical; the point is its size, next to the success rates by
+    correlation regime. It is the clock of the opportunity set, not of the realised positions."""
     lvl = panel["lvl"]
     N = lvl.shape[1]
     rho = panel_corr(panel)
@@ -2029,6 +2137,8 @@ def sensitivity(panel: dict, strat: pd.DataFrame, out_dir: Path) -> pd.DataFrame
 
 def split_holdout(panel: dict, frac: float = HOLDOUT_FRAC
                   ) -> tuple[dict, pd.Timestamp | None]:
+    """Cuts the panel at the first session of the last `frac` of the sample and returns the research panel (data
+    before the cut, with the correlation regimes recomputed on it) and the cut date."""
     if frac <= 0:
         return panel, None
     idx = panel["lvl"].index
@@ -2041,6 +2151,8 @@ def split_holdout(panel: dict, frac: float = HOLDOUT_FRAC
 
 
 def holdout_evaluation(panel: dict, start: pd.Timestamp, out_dir: Path) -> None:
+    """One-time holdout test: the success map is fitted on trades that ended before the cut and the sizing rules are
+    applied to trades entered after it; the turning-point split is then replicated on the holdout breakouts."""
     lvl = panel["lvl"]
     print(f"\n=== HOLDOUT (untouched until now): {start.date()} .. "
           f"{lvl.index[-1].date()} ===")

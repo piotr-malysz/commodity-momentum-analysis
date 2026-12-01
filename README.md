@@ -31,22 +31,33 @@ and their alpha on it is zero (t between -0.4 and 0.1), and plain time-series mo
   20-day horizon, the breakouts with the trend keep a Sharpe of 0.59-0.65 at twice the costs.
 - **A breakout system adds nothing to 12-month momentum** in this universe. If a book already runs time-series
   momentum, a Donchian overlay is the same exposure.
+- **Regimes matter for risk, not for picking trades.** With equal risk per market, the high-correlation third of days
+  carries 45% of the portfolio's variance, and the 27 markets amount to 4.5 independent bets then against 6.8 in
+  the low-correlation third. Scale to a portfolio volatility target, not only per market.
 
 ## Literature
 
 - **Trend following in commodities.** Szakmary, Shen and Sharma (2010) find that moving-average and channel rules
   earn positive net returns in most of 28 commodity markets; Marshall, Cahan and Cahan (2008) find that the best rules
   lose their significance after a data-snooping correction. Moskowitz, Ooi and Pedersen (2012) define time-series
-  momentum, the benchmark here. Sepp and Lucic (2026) show that trend-following systems of all kinds are strongly
+  momentum, the benchmark here, and Hurst, Ooi and Pedersen (2017) trace it over a century; Levine and Pedersen
+  (2016) show that time-series momentum and moving-average crossovers are equivalent representations of linear trend
+  filters, which is why a channel rule is not expected to carry its own alpha. Volatility scaling of positions follows
+  Baltas and Kosowski (2013). Sepp and Lucic (2026) show that trend-following systems of all kinds are strongly
   correlated, which is what the alpha test below finds for breakouts.
 - **Turning points.** Goulding, Harvey and Mazzoleni (2023, 2024) show that trend breaks, where slow and fast momentum
   disagree, explain much of the weak performance of trend strategies; a breakout against the 12-month trend is such a
   disagreement.
-- **Term structure.** Fuertes, Miffre and Rallis (2010) combine momentum with roll yield in commodity futures; this is
-  the carry context tested with exchange data.
+- **Term structure.** Miffre and Rallis (2007) find momentum profits in commodity futures that come with buying
+  backwardated and selling contangoed contracts; Erb and Harvey (2006) show that roll yield drives commodity futures
+  returns; Fuertes, Miffre and Rallis (2010) combine momentum with roll yield. This is the carry context tested with
+  exchange data.
 - **Method.** Triple barrier, meta-labeling, uniqueness weights, purged and combinatorial cross-validation (López de
   Prado 2018); probability of backtest overfitting (Bailey, Borwein, López de Prado and Zhu 2017); deflated Sharpe
-  ratio (Bailey and López de Prado 2014).
+  ratio (Bailey and López de Prado 2014); Platt (1999) calibration; the Corwin and Schultz (2012) spread estimator,
+  which builds on the high-low volatility of Parkinson (1980).
+- **Clock.** The variance clock borrows the directing process of Clark (1973), operational time driven by activity
+  rather than the calendar (presented in Mantegna and Stanley 2000), with variance in place of volume.
 
 ## Data
 
@@ -135,6 +146,27 @@ design in both periods. None was chosen on the holdout.
   of backtest overfitting is 11.5-15.3% with 8, 10 or 12 blocks and 30% with 6 blocks (only 20 splits), and the
   120-day window is the most frequent in-sample winner for every number of blocks (`sensitivity.csv`).
 
+### Where the risk sits (variance clock)
+
+The success rate does not depend on the regime, but the risk does. Measured in a clock that runs with variance
+instead of calendar days, each regime's share of the risk is its days times its variance:
+
+| regime | share of days | share of variance | rate of the clock |
+|---|---|---|---|
+| low volatility (each market against its own past) | 36% | 21% | 0.58 |
+| middle volatility | 28% | 25% | 0.90 |
+| high volatility | 35% | 53% | 1.52 |
+| low cross-market correlation (mean 0.11) | 32% | 26% | 0.80 |
+| middle correlation (mean 0.14) | 31% | 29% | 0.96 |
+| high correlation (mean 0.19) | 37% | 45% | 1.21 |
+
+For volatility, half of a market's risk accrues in a third of its days, which is what per-market volatility scaling
+removes. For correlation it does not: after scaling, the variance of an equal-risk portfolio is proportional to
+1 + 26 x mean correlation, so 75-83% of it is covariance, and the 27 markets are worth 6.8 independent bets in
+low-correlation periods and 4.5 in high-correlation ones (`time_budget.csv`, `portfolio_clock.csv`). The correlation
+regimes are defined by the same correlation, so the direction is built in; the size is the result. Breakouts succeed
+equally often in all of these regimes, so the regimes are a question for sizing the book, not for selecting trades.
+
 ## Limitations
 
 - Costs are assumed by sector, not measured; with the Yahoo/EIA source they come from the Corwin-Schultz estimator.
@@ -178,7 +210,8 @@ Settings are module-level constants at the top of `momentum_analysis.py` (`SEPP_
 | `benchmarks.csv`, `barrier_designs.csv`, `alpha_vs_tsmom.csv` | Sharpe ratios by cost level, barrier designs, alpha on momentum |
 | `fig5_cpcv_sharpe.png`, `fig6_pbo_cscv.png`, `holdout.csv` | CPCV paths, PBO, holdout sizing rules |
 | `sensitivity.csv` | Filter threshold on CPCV paths and number of PBO blocks |
-| `time_budget.csv`, `portfolio_clock.csv`, `fig2`-`fig4` | Variance-clock diagnostics, payoff distributions, roll handling demo |
+| `time_budget.csv`, `portfolio_clock.csv` | Share of days and of variance by volatility and correlation regime |
+| `fig2`-`fig4` | Payoff distributions, the conditional band of one market, roll handling demo |
 | `run_log.txt` | Full console output of the run |
 
 Columns of the success tables: `P_success_w` (uniqueness-weighted share of trades with a positive net result),
@@ -191,16 +224,36 @@ table).
 - Bailey D., Borwein J., López de Prado M., Zhu Q. (2017), The probability of backtest overfitting, Journal of
   Computational Finance 20(4).
 - Bailey D., López de Prado M. (2014), The deflated Sharpe ratio, Journal of Portfolio Management 40(5).
+- Baltas A., Kosowski R. (2013), Momentum strategies in futures markets and trend-following funds, SSRN working
+  paper.
+- Clark P. (1973), A subordinated stochastic process model with finite variance for speculative prices, Econometrica
+  41(1), 135-155.
 - Corwin S., Schultz P. (2012), A simple way to estimate bid-ask spreads from daily high and low prices, Journal of
-  Finance 67(2).
+  Finance 67(2), 719-760.
+- Erb C., Harvey C. (2006), The strategic and tactical value of commodity futures, Financial Analysts Journal 62(2),
+  69-97.
 - Fuertes A.-M., Miffre J., Rallis G. (2010), Tactical allocation in commodity futures markets: combining momentum
-  and term structure signals, Journal of Banking and Finance 34(10).
+  and term structure signals, Journal of Banking and Finance 34(10), 2530-2548.
 - Goulding C., Harvey C., Mazzoleni M. (2023), Momentum turning points, Journal of Financial Economics.
 - Goulding C., Harvey C., Mazzoleni M. (2024), Breaking bad trends, Financial Analysts Journal 80(1).
+- Hurst B., Ooi Y. H., Pedersen L. H. (2017), A century of evidence on trend-following investing, Journal of
+  Portfolio Management 44(1), 15-29.
+- Kaufman P. (2013), Trading Systems and Methods, 5th edition, Wiley.
+- Levine A., Pedersen L. H. (2016), Which trend is your friend?, Financial Analysts Journal 72(3), 51-66.
 - López de Prado M. (2018), Advances in Financial Machine Learning, Wiley.
+- Mantegna R., Stanley H. E. (2000), An Introduction to Econophysics: Correlations and Complexity in Finance,
+  Cambridge University Press.
+- Markowitz H. (1952), Portfolio selection, Journal of Finance 7(1), 77-91.
 - Marshall B., Cahan R., Cahan J. (2008), Can commodity futures be profitably traded with quantitative market timing
   strategies?, Journal of Banking and Finance 32(9).
-- Moskowitz T., Ooi Y. H., Pedersen L. H. (2012), Time series momentum, Journal of Financial Economics 104(2).
+- Miffre J., Rallis G. (2007), Momentum strategies in commodity futures markets, Journal of Banking and Finance 31(6),
+  1863-1886.
+- Moskowitz T., Ooi Y. H., Pedersen L. H. (2012), Time series momentum, Journal of Financial Economics 104(2),
+  228-250.
+- Parkinson M. (1980), The extreme value method for estimating the variance of the rate of return, Journal of
+  Business 53(1), 61-65.
+- Platt J. (1999), Probabilistic outputs for support vector machines and comparisons to regularized likelihood
+  methods, in Advances in Large Margin Classifiers, MIT Press.
 - Sepp A., Lucic V. (2026), The science and practice of trend-following systems, arXiv 2607.19497.
 - Szakmary A., Shen Q., Sharma S. (2010), Trend-following trading strategies in commodity futures: a re-examination,
   Journal of Banking and Finance 34(2).
