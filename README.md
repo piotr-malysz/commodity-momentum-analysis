@@ -82,7 +82,7 @@ closes only, so costs are an assumption: round trips of 6 bp for energy and meta
 
 ## Results
 
-All numbers come from `python momentum_analysis.py` (about two minutes); the console output is saved in
+All numbers come from `python momentum_analysis.py` (about three minutes); the console output is saved in
 `results/run_log.txt`. Expectancy is in units of the barrier volatility.
 
 ### Which breakouts succeed (layer A: 147,507 breakouts, all windows)
@@ -128,11 +128,20 @@ design in both periods. None was chosen on the holdout.
 - **Sizing rules.** On CPCV paths the success-map filter (trade only cells above 55%) raises the Sharpe ratio of the
   default trades from 0.24 to 0.27 on average and beats them on 71% of paths, at 28% of the exposure; on the holdout it
   doubles it (0.37 to 0.77, 25% exposure). Fractional Kelly on the lower Wilson bound never bets, because no cell has
-  a lower bound above break-even.
+  a lower bound above break-even, whatever the fraction.
+- **Sensitivity.** The filter depends on its threshold: at 52% it keeps 56% of the trades and lifts the mean CPCV
+  Sharpe ratio to 0.49 (better than all trades on every path), at 58% it keeps under 1% of them and loses (-0.07).
+  A low threshold mostly drops the cells of breakouts against the trend, which is the effect above. The probability
+  of backtest overfitting is 11.5-15.3% with 8, 10 or 12 blocks and 30% with 6 blocks (only 20 splits), and the
+  120-day window is the most frequent in-sample winner for every number of blocks (`sensitivity.csv`).
 
 ## Limitations
 
 - Costs are assumed by sector, not measured; with the Yahoo/EIA source they come from the Corwin-Schultz estimator.
+  On synthetic data with known spreads that estimator is biased up (0.25-0.29% for a true 0.10%), as is known for
+  spreads that are small next to the daily range. Its overnight adjustment works as intended: on days next to a gap
+  it moves the two-day estimate from 0.21% to 0.34%, back toward the 0.38% the estimator gives on days without gaps
+  (`--synthetic` prints the check).
 - The carry test needs Contract 1 and Contract 2 prices, which only the `yahoo-eia` source has, for three energy
   markets, and EIA data end in April 2024. With the default source the third context is the 12-month trend.
 - Back-adjusted generic contracts follow Bloomberg's roll rule; returns between rolls are those of the front contract.
@@ -168,6 +177,7 @@ Settings are module-level constants at the top of `momentum_analysis.py` (`SEPP_
 | `calibration.csv`, `fig8_calibration.png` | Out-of-sample log loss of the success map against the base rate |
 | `benchmarks.csv`, `barrier_designs.csv`, `alpha_vs_tsmom.csv` | Sharpe ratios by cost level, barrier designs, alpha on momentum |
 | `fig5_cpcv_sharpe.png`, `fig6_pbo_cscv.png`, `holdout.csv` | CPCV paths, PBO, holdout sizing rules |
+| `sensitivity.csv` | Filter threshold on CPCV paths and number of PBO blocks |
 | `time_budget.csv`, `portfolio_clock.csv`, `fig2`-`fig4` | Variance-clock diagnostics, payoff distributions, roll handling demo |
 | `run_log.txt` | Full console output of the run |
 

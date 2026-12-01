@@ -423,6 +423,44 @@ def corwin_schultz_spread(high: pd.Series, low: pd.Series,
     return out.where(valid >= min_obs).shift(1)
 
 
+def cs_two_day(high: pd.Series, low: pd.Series, floor: bool = True) -> pd.Series:
+    """Two-day Corwin-Schultz spread estimates before averaging (negative ones set to zero if floor)."""
+    hl2 = np.log(high / low) ** 2
+    beta = hl2.rolling(2).sum()
+    gamma = np.log(high.rolling(2).max() / low.rolling(2).min()) ** 2
+    den = 3.0 - 2.0 * np.sqrt(2.0)
+    alpha = (np.sqrt(2 * beta) - np.sqrt(beta)) / den - np.sqrt(gamma / den)
+    s = 2 * (np.exp(alpha) - 1) / (1 + np.exp(alpha))
+    return s.clip(lower=0) if floor else s
+
+
+def overnight_validation(panel: dict) -> dict:
+    """Checks the overnight adjustment of Corwin and Schultz (2012) on synthetic data with known spreads.
+
+    On the two days around an overnight gap (previous close outside today's range) the gap inflates the two-day
+    range and biases the estimate down. The adjustment is right if it brings those days back to the estimator's own
+    level on days without gaps; the true spread is reported too, but the estimator is biased up for small spreads,
+    so it is not the reference."""
+    hi_df, lo_df, cl_df, truth = panel["high"], panel["low"], panel["close_raw"], panel["true_spread"]
+    cols = [c for c, t in panel["mode"].items() if t == "log" and c in hi_df.columns]
+    acc = defaultdict(list)
+    for c in cols:
+        h, lo, cl = hi_df[c], lo_df[c], cl_df[c]
+        pc = cl.shift(1)
+        outside = (pc > h) | (pc < lo)
+        gap_days = outside | outside.shift(-1, fill_value=False)
+        h2, l2 = overnight_adjust(h, lo, cl)
+        for floor, tag in ((True, ""), (False, "_unfloored")):
+            raw, adj = cs_two_day(h, lo, floor), cs_two_day(h2, l2, floor)
+            acc["gap_unadjusted" + tag].append(raw[gap_days].mean())
+            acc["gap_adjusted" + tag].append(adj[gap_days].mean())
+            acc["clean" + tag].append(adj[~gap_days].mean())
+        acc["truth_gap_days"].append(truth[c][gap_days].mean())
+        acc["truth_clean_days"].append(truth[c][~gap_days].mean())
+        acc["share_affected"].append(float(gap_days.mean()))
+    return {k: float(np.mean(v)) for k, v in acc.items()}
+
+
 def tercile_vs_past(series: pd.Series, rank_win: int = RANK_WIN) -> pd.Series:
     q33 = series.rolling(rank_win).quantile(1 / 3).shift(1)
     q66 = series.rolling(rank_win).quantile(2 / 3).shift(1)
@@ -1388,14 +1426,20 @@ def cpcv_sharpe_paths(panel: dict, strat_ev: pd.DataFrame,
     return pd.DataFrame(rows), m_mean
 
 
-def pbo_cscv(panel: dict, out_dir: Path) -> tuple[np.ndarray, float]:
+def window_returns(panel: dict) -> pd.DataFrame:
+    """Daily portfolio returns of the breakout trades for every window of the grid (the PBO trials)."""
     lvl = panel["lvl"]
     cols = {}
     for n in N_GRID:
         ev = sequential_events(panel, n=n)
         cols[f"window{n}"] = (_daily_flows(lvl, ev).sum(axis=1) / lvl.shape[1])
-    M = pd.DataFrame(cols)
-    blocks = np.array_split(np.arange(len(M)), S_PBO)
+    return pd.DataFrame(cols)
+
+
+def pbo_lambdas(M: pd.DataFrame, S: int = S_PBO) -> tuple[np.ndarray, list, int]:
+    """CSCV (Bailey et al. 2017): split the rows into S blocks, take every half as in-sample, and record the
+    logit of the out-of-sample rank of the in-sample winner."""
+    blocks = np.array_split(np.arange(len(M)), S)
     keep = [b[H_VERT:] for b in blocks]
 
     def sr(x: pd.Series) -> float:
@@ -1403,10 +1447,10 @@ def pbo_cscv(panel: dict, out_dir: Path) -> tuple[np.ndarray, float]:
         return float(x.mean() / s * np.sqrt(252)) if s > 0 else np.nan
 
     lam, winners, skipped = [], [], 0
-    for comb in itertools.combinations(range(S_PBO), S_PBO // 2):
+    for comb in itertools.combinations(range(S), S // 2):
         is_rows = np.concatenate([keep[b] for b in comb])
         oos_rows = np.concatenate(
-            [keep[b] for b in range(S_PBO) if b not in comb])
+            [keep[b] for b in range(S) if b not in comb])
         sr_is = M.iloc[is_rows].apply(sr)
         sr_oos = M.iloc[oos_rows].apply(sr)
         if sr_is.isna().any() or sr_oos.isna().any():
@@ -1416,7 +1460,12 @@ def pbo_cscv(panel: dict, out_dir: Path) -> tuple[np.ndarray, float]:
         omega = float(sr_oos.rank(method="average")[n_star]) / (len(sr_oos) + 1)
         lam.append(math.log(omega / (1.0 - omega)))
         winners.append(n_star)
-    lam = np.array(lam)
+    return np.array(lam), winners, skipped
+
+
+def pbo_cscv(panel: dict, out_dir: Path) -> tuple[np.ndarray, float]:
+    M = window_returns(panel)
+    lam, winners, skipped = pbo_lambdas(M, S_PBO)
     if not len(lam):
         print("\n[PBO] no valid splits - skipping.")
         return lam, np.nan
@@ -1945,6 +1994,39 @@ def fig_summary(res_dir: Path, path: Path) -> None:
     plt.close(fig)
 
 
+P_MIN_GRID = (0.52, 0.55, 0.58)
+S_PBO_GRID = (6, 8, 10, 12)
+
+
+def sensitivity(panel: dict, strat: pd.DataFrame, out_dir: Path) -> pd.DataFrame:
+    """How much the conclusions depend on two free settings: the threshold of the success-map filter (P_MIN, on
+    CPCV paths) and the number of blocks of the PBO split (S). KELLY_FRAC is not varied: the Kelly rule sizes on the
+    lower Wilson bound, which is below break-even in every cell, so any fraction gives no trades."""
+    rows = []
+    for p_min in P_MIN_GRID:
+        paths, m_mean = cpcv_sharpe_paths(panel, strat, p_min=p_min)
+        if paths.empty:
+            continue
+        rows.append({"setting": "P_MIN", "value": p_min, "filter_sharpe_mean": float(paths["SR_filter"].mean()),
+                     "filter_sharpe_min": float(paths["SR_filter"].min()),
+                     "filter_sharpe_max": float(paths["SR_filter"].max()),
+                     "base_sharpe": float(paths["SR_base"].mean()), "filter_exposure": float(m_mean[1]),
+                     "share_paths_filter_beats_base": float((paths["SR_filter"] > paths["SR_base"]).mean())})
+    M = window_returns(panel)
+    for S in S_PBO_GRID:
+        lam, winners, _ = pbo_lambdas(M, S)
+        if len(lam):
+            top = pd.Series(winners).value_counts()
+            rows.append({"setting": "S_PBO", "value": S, "splits": len(lam), "pbo": float((lam <= 0).mean()),
+                         "median_lambda": float(np.median(lam)), "most_frequent_winner": top.index[0],
+                         "winner_share": float(top.iloc[0] / len(winners))})
+    out = pd.DataFrame(rows)
+    out.to_csv(out_dir / "sensitivity.csv", index=False)
+    print("\n--- [SENSITIVITY] filter threshold on CPCV paths, number of PBO blocks ---")
+    print(out.to_string(index=False, float_format=lambda v: f"{v: .3f}"))
+    return out
+
+
 def split_holdout(panel: dict, frac: float = HOLDOUT_FRAC
                   ) -> tuple[dict, pd.Timestamp | None]:
     if frac <= 0:
@@ -2097,35 +2179,22 @@ def main() -> None:
         print("(known positive level bias for small spreads; the VARIATION "
               "of cost is what is reliable)")
 
-        def _raw_S(H, L):
-            hl2 = np.log(H / L) ** 2
-            beta = hl2.rolling(2).sum()
-            gamma = np.log(H.rolling(2).max() / L.rolling(2).min()) ** 2
-            den = 3.0 - 2.0 * np.sqrt(2.0)
-            alpha = (np.sqrt(2 * beta) - np.sqrt(beta)) / den \
-                - np.sqrt(gamma / den)
-            return (2 * (np.exp(alpha) - 1) / (1 + np.exp(alpha))).clip(lower=0)
-
-        hi_df, lo_df, cl_df = panel["high"], panel["low"], panel["close_raw"]
-        true_med = float(panel["true_spread"].median().median())
-        log_cols = [c for c, t in panel["mode"].items()
-                    if t == "log" and c in hi_df.columns]
-        raw_l, adj_l, covered = [], [], []
-        for c in log_cols:
-            pc = cl_df[c].shift(1)
-            outside = (pc > hi_df[c]) | (pc < lo_df[c])
-            mask2 = outside | outside.shift(-1, fill_value=False)
-            h2, l2 = overnight_adjust(hi_df[c], lo_df[c], cl_df[c])
-            raw_l.append(_raw_S(hi_df[c], lo_df[c])[mask2].mean())
-            adj_l.append(_raw_S(h2, l2)[mask2].mean())
-            covered.append(float(mask2.mean()))
+        ov = overnight_validation(panel)
         print(f"\n--- [CS] OVERNIGHT adjustment validation (days affected "
-              f"~{np.mean(covered):.0%}) ---")
-        print(f"CS spread on affected days:  unadjusted {np.mean(raw_l):.5f} | "
-              f"adjusted {np.mean(adj_l):.5f} | truth {true_med:.5f}")
-        print("direction consistent with CS 2012: an unadjusted gap inflates "
-              "gamma\n-> spread UNDERSTATED; the adjustment moves it toward "
-              "the truth (isolates intraday noise)")
+              f"~{ov['share_affected']:.0%}) ---")
+        print(f"two-day CS estimates, mean in % of price (negative estimates set to zero as in CS 2012):\n"
+              f"  days next to a gap:  unadjusted {100 * ov['gap_unadjusted']:.3f} | adjusted "
+              f"{100 * ov['gap_adjusted']:.3f}\n"
+              f"  days without a gap:  {100 * ov['clean']:.3f} (the estimator's own level, the reference)\n"
+              f"  true spread on the gap days {100 * ov['truth_gap_days']:.3f}, on the other days "
+              f"{100 * ov['truth_clean_days']:.3f}")
+        print(f"  same without the zero floor: gap days unadjusted {100 * ov['gap_unadjusted_unfloored']:.3f} | "
+              f"adjusted {100 * ov['gap_adjusted_unfloored']:.3f} | days without a gap "
+              f"{100 * ov['clean_unfloored']:.3f}")
+        print("(a gap inflates the two-day range and pushes the estimate DOWN; the adjustment should bring gap days "
+              "back to the\n estimator's level on days without gaps. Both levels sit above the true spread: CS is "
+              "biased up when the spread\n is small next to the intraday range, which is why the truth is not the "
+              "reference for this check)")
 
         ene_cols = [c for c, t in panel["mode"].items() if t == "diff"]
         if ene_cols:
@@ -2245,6 +2314,7 @@ def main() -> None:
         fig_cpcv(paths, OUT / "fig5_cpcv_sharpe.png")
 
     pbo_cscv(panel, OUT)
+    sensitivity(panel, strat, OUT)
     if holdout_start is not None:
         holdout_evaluation(full_panel, holdout_start, OUT)
     benchmark_portfolios(full_panel, holdout_start, OUT)

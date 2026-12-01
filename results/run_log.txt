@@ -120,6 +120,16 @@ most frequent IS winner: window120 (38/70); N=8 -> lambda bounded to +/-2.08
 Deflated Sharpe (Bailey & Lopez de Prado 2014): best of 8 windows = window120, SR +0.450; expected max SR of 8 null trials 0.173 -> DSR = 94.1%
 (DSR = probability that the best window's true Sharpe beats what pure selection luck would produce; > 95% is the usual bar)
 
+--- [SENSITIVITY] filter threshold on CPCV paths, number of PBO blocks ---
+setting   value  filter_sharpe_mean  filter_sharpe_min  filter_sharpe_max  base_sharpe  filter_exposure  share_paths_filter_beats_base   splits    pbo  median_lambda most_frequent_winner  winner_share
+  P_MIN   0.520               0.490              0.420              0.565        0.244            0.563                          1.000      NaN    NaN            NaN                  NaN           NaN
+  P_MIN   0.550               0.268              0.184              0.322        0.244            0.277                          0.714      NaN    NaN            NaN                  NaN           NaN
+  P_MIN   0.580              -0.068             -0.108              0.002        0.244            0.008                          0.000      NaN    NaN            NaN                  NaN           NaN
+  S_PBO   6.000                 NaN                NaN                NaN          NaN              NaN                            NaN   20.000  0.300          0.693            window120         0.500
+  S_PBO   8.000                 NaN                NaN                NaN          NaN              NaN                            NaN   70.000  0.129          0.693            window120         0.543
+  S_PBO  10.000                 NaN                NaN                NaN          NaN              NaN                            NaN  252.000  0.115          0.693            window120         0.552
+  S_PBO  12.000                 NaN                NaN                NaN          NaN              NaN                            NaN  924.000  0.153          0.693            window120         0.574
+
 === HOLDOUT (untouched until now): 2021-02-01 .. 2026-07-10 ===
 layer B: maps fitted on 10051 events that ended before the holdout; applied to 1985 holdout events
   rule  events  mean_exposure  sharpe

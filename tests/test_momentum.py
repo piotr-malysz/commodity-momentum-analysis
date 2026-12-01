@@ -109,3 +109,28 @@ def test_wider_barriers_reach_the_time_limit_more_often():
     tight = ma.apply_triple_barrier(lvl, sig, trgt, 2.0, 2.0, 40)
     wide = ma.apply_triple_barrier(lvl, sig, trgt, 20.0, 20.0, 40)
     assert (wide["barrier"] == "V").mean() > 0.9 > (tight["barrier"] == "V").mean()
+
+
+def test_overnight_adjustment_brings_gap_days_back_to_the_level_of_days_without_gaps():
+    panel = ma.prepare_panel_synth(n_log=3, n_ene=1, T=2500)
+    ov = ma.overnight_validation(panel)
+    # without the zero floor the effect is not masked: gaps push the estimate far down, the adjustment undoes it
+    assert ov["gap_unadjusted_unfloored"] < ov["gap_adjusted_unfloored"]
+    assert abs(ov["gap_adjusted_unfloored"] - ov["clean_unfloored"]) < abs(ov["gap_unadjusted_unfloored"] - ov["clean_unfloored"])
+    assert abs(ov["gap_adjusted"] - ov["clean"]) < abs(ov["gap_unadjusted"] - ov["clean"])
+
+
+def test_pbo_is_low_when_one_trial_is_always_best_and_high_for_noise():
+    n = 2000
+    pbos = []
+    for seed in range(12):
+        rng = np.random.default_rng(seed)
+        noise = pd.DataFrame(rng.normal(0, 0.01, (n, 6)), columns=[f"t{i}" for i in range(6)])
+        lam, _, _ = ma.pbo_lambdas(noise, 8)
+        pbos.append((lam <= 0).mean())
+    good = noise.copy()
+    good["t0"] = good["t0"] + 0.004
+    lam_good, winners, _ = ma.pbo_lambdas(good, 8)
+    assert (lam_good <= 0).mean() == 0.0 and set(winners) == {"t0"}
+    # with no skill, the in-sample winner is a coin flip out of sample: PBO near one half on average
+    assert 0.3 < np.mean(pbos) < 0.7
