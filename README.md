@@ -29,6 +29,10 @@ Regimes matter for risk, not for picking trades: with equal risk per market the 
 carries 45 % of the portfolio's variance, and the 27 markets are worth 4.5 independent bets then against 6.8 in the
 low-correlation third.
 
+![Breakouts with and against the trend, and Sharpe ratios](results/fig9_summary.png)
+
+*Success of breakouts with and against the 12-month trend, and Sharpe ratios of the trend rules, in the research window and the holdout.*
+
 ## How it was done
 
 - **Events and labels:** fresh Donchian breakouts for windows of 10 to 120 sessions, entered at the next close,
@@ -40,18 +44,9 @@ low-correlation third.
 
 ## More
 
-- [DETAILS.md](DETAILS.md): what a portfolio manager can take from it, literature, data, method, every result,
-  limitations, all outputs and references
+- [DETAILS.md](DETAILS.md): how to install and run it, what a portfolio manager can take from it, literature, data,
+  method, every result, limitations, all outputs and references
 - `results/`: tables and figures, and `run_log.txt` with the full console output
-
-## Quick start
-
-```bash
-pip install -r requirements.txt
-python momentum_analysis.py                     # 27 back-adjusted commodity futures, 1990-2026, about 3 min
-python momentum_analysis.py --source yahoo-eia  # 8-market panel with EIA Contract 1/2 and the carry test
-pytest
-```
 
 ## Data and licence
 
