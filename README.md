@@ -10,20 +10,21 @@ Breakouts with the trend succeed more often than those against it, also on the h
 
 ## Key results
 
-27 back-adjusted commodity futures; research window 1990-2021, a 15 % holdout 2021-2026 scored once, and again when
-roll costs were added; Sharpe ratios after the assumed costs of trades and rolls, equal risk per market.
+27 back-adjusted commodity futures; research window 1990-2021, a 15 % holdout 2021-2026 scored once, and again after
+two [corrections](DETAILS.md#corrections) (costs of rolls, missing roll-day returns) that changed no rule; Sharpe
+ratios after the assumed costs of trades and rolls, equal risk per market.
 
 | Measure | 1990-2021 | Holdout 2021-2026 |
 |---|---|---|
-| Breakout success with the 12-month trend | 52.8 % | 52.2 % |
-| Breakout success against the 12-month trend | 47.1 % | 46.2 % |
-| Sharpe: default breakouts, 2-sigma barriers | 0.19 | 0.38 |
-| Sharpe: breakouts with the trend, barriers scaled to a 20-day horizon | 0.63 | 0.64 |
-| Sharpe: time-series momentum, 12 months | **0.87** | **0.71** |
+| Breakout success with the 12-month trend | 52.8 % | 52.0 % |
+| Breakout success against the 12-month trend | 46.9 % | 46.3 % |
+| Sharpe: default breakouts, 2-sigma barriers | 0.19 | 0.34 |
+| Sharpe: breakouts with the trend, barriers scaled to a 20-day horizon | 0.67 | 0.68 |
+| Sharpe: time-series momentum, 12 months | **0.87** | **0.70** |
 
-Success is 50.7-51.5 % in every volatility tercile, and a success map built on the regimes improves out-of-sample log
-loss over the base rate by 0.06 % (95 % interval -0.06 % to +0.18 %). The horizon-scaled breakouts with the trend
-correlate 0.79-0.85 with 12-month momentum and have no alpha on it (t between -0.4 and 0.1).
+Success is 50.8-51.3 % in every volatility tercile, and a success map built on the regimes improves out-of-sample log
+loss over the base rate by 0.08 % (95 % interval -0.06 % to +0.21 %). The horizon-scaled breakouts with the trend
+correlate 0.79-0.85 with 12-month momentum and have no alpha on it (t between 0.0 and 0.4).
 
 Regimes matter for risk, not for picking trades: with equal risk per market the high-correlation third of days
 carries 45 % of the portfolio's variance, and the 27 markets are worth 4.5 independent bets then against 6.8 in the
@@ -52,6 +53,7 @@ low-correlation third.
 
 Back-adjusted Bloomberg generic contracts from
 [ArturSepp/TrendFollowingSystems](https://github.com/ArturSepp/TrendFollowingSystems), downloaded from a pinned commit
-and checked with SHA-256; the alternative panel uses Yahoo Finance and EIA. Downloads are stored in `data/` (ignored
-by git). Costs of trades and rolls are assumed by sector and every result is also reported at 0x, 2x and 4x them. For
-research and education only, not investment advice. Code: MIT.
+and checked with SHA-256; the alternative panel uses Yahoo Finance and EIA. The file has no return for WTI and heating
+oil on the day after a contract expires; it is computed from EIA settlements (`roll_returns.csv`). Downloads are
+stored in `data/` (ignored by git). Costs of trades and rolls are assumed by sector and every result is also reported
+at 0x, 2x and 4x them. For research and education only, not investment advice. Code: MIT.

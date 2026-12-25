@@ -2,7 +2,7 @@
 
 The short version is in [README.md](README.md). This file holds the full write-up.
 
-Contents: [What a portfolio manager can take from it](#what-a-portfolio-manager-can-take-from-it) · [Literature](#literature) · [Data](#data) · [Method](#method) · [Results](#results) · [Limitations](#limitations) · [Usage](#usage) · [Outputs (`results/`)](#outputs-results) · [References](#references) · [Disclaimer](#disclaimer)
+Contents: [What a portfolio manager can take from it](#what-a-portfolio-manager-can-take-from-it) · [Literature](#literature) · [Data](#data) · [Method](#method) · [Results](#results) · [Limitations](#limitations) · [Corrections](#corrections) · [Usage](#usage) · [Outputs (`results/`)](#outputs-results) · [References](#references) · [Disclaimer](#disclaimer)
 
 When do Donchian-channel breakouts in commodity futures succeed, and does knowing the market's state help? The
 script labels every breakout with a triple barrier, conditions its success on the volatility regime, cross-market
@@ -11,28 +11,28 @@ of *Advances in Financial Machine Learning* (López de Prado 2018): uniqueness w
 CPCV, the probability of backtest overfitting and the deflated Sharpe ratio, plus a 15% holdout kept for the end.
 
 **Answer.** On 27 commodity futures from 1990 to 2026, volatility and correlation regimes tell nothing about whether
-a breakout will work: success rates are 50.7-51.5% in every volatility tercile, and the conditioned success map
-improves the out-of-sample log loss over the plain base rate by 0.06% (95% interval -0.06% to +0.18%). What matters
-is the direction of the 12-month trend: breakouts with it succeed 52.8% of the time, breakouts against it 47.1%
-(Goulding, Harvey and Mazzoleni's turning points), and the split replicates on the 2021-2026 holdout (52.2% against
-46.2%). The default barriers, 2 daily volatilities away, close a trade after 7.7 sessions on average, which judges a
+a breakout will work: success rates are 50.8-51.3% in every volatility tercile, and the conditioned success map
+improves the out-of-sample log loss over the plain base rate by 0.08% (95% interval -0.06% to +0.21%). What matters
+is the direction of the 12-month trend: breakouts with it succeed 52.8% of the time, breakouts against it 46.9%
+(Goulding, Harvey and Mazzoleni's turning points), and the split replicates on the 2021-2026 holdout (52.0% against
+46.3%). The default barriers, 2 daily volatilities away, close a trade after 7.7 sessions on average, which judges a
 months-long trend signal over a week; with barriers scaled to the holding horizon and only breakouts with the trend,
-the Sharpe ratio after costs rises from 0.19 to 0.63 in the research window and from 0.38 to 0.64 on the holdout.
+the Sharpe ratio after costs rises from 0.19 to 0.67 in the research window and from 0.34 to 0.68 on the holdout.
 Even then, the breakouts are 12-month time-series momentum in another form: their correlation with it is 0.79-0.85
-and their alpha on it is zero (t between -0.4 and 0.1), and plain time-series momentum has the higher Sharpe ratio
-(0.87 and 0.71).
+and their alpha on it is zero (t between 0.0 and 0.4), and plain time-series momentum has the higher Sharpe ratio
+(0.87 and 0.70).
 
 ![Breakouts with and against the 12-month trend, and Sharpe ratios of the trend rules](results/fig9_summary.png)
 
 ## What a portfolio manager can take from it
 
-- **Do not trade breakouts against the 12-month trend.** They lose in both periods: expectancy -0.20 volatility units
-  per trade from 1990 to 2021 (95% interval -0.29 to -0.12) and -0.23 from 2021 to 2026 (-0.45 to -0.03).
+- **Do not trade breakouts against the 12-month trend.** They lose in both periods: expectancy -0.21 volatility units
+  per trade from 1990 to 2021 (95% interval -0.30 to -0.13) and -0.22 from 2021 to 2026 (-0.45 to -0.01).
 - **Volatility and correlation regimes are not a filter for breakouts.** Neither changes the success rate by more than
   the noise, in any window from 10 to 120 days.
 - **Size the exits to the signal.** Stops and targets 2 daily sigmas away turn a trend signal into a one-week trade
   that does not survive twice the assumed costs (Sharpe -0.11); with barriers scaled by the square root of a 10- or
-  20-day horizon, the breakouts with the trend keep a Sharpe of 0.49-0.55 at twice the costs.
+  20-day horizon, the breakouts with the trend keep a Sharpe of 0.51-0.58 at twice the costs.
 - **A breakout system adds nothing to 12-month momentum** in this universe. If a book already runs time-series
   momentum, a Donchian overlay is the same exposure.
 - **Regimes matter for risk, not for picking trades.** With equal risk per market, the high-correlation third of days
@@ -76,6 +76,17 @@ closes only, so costs are an assumption: round trips of 6 bp for energy and meta
 6 in metals and livestock, 5 in grains and softs, charged in proportion to the sessions a position is held. Every
 trading result is also reported at 0x, 2x and 4x these costs.
 
+**Roll days of WTI and heating oil.** On the first session after a contract expires the Sepp file repeats the last
+price of these two, so the move of that day is missing from every later price. It is computed instead from the EIA's
+daily futures settlements: contract 1 on the day over contract 2 on the session before, which are the same contract.
+Every price from that day on is scaled by the ratio of the two. `roll_returns.csv` lists both settlements behind each
+filled day (also for RBOB, which is not used here); in this window they are 532 days for WTI and 321 for heating oil,
+of which 191, most of them before 1994, are other days on which the file repeats a price. The table comes from
+`fill_missing` in [refining-margins](https://github.com/piotr-malysz/refining-margins), which checks it against the
+file. Where the EIA lacks one of the two prices the move stays missing and counts as zero: on 17 roll days of WTI and
+116 of heating oil, most of them before 2004, and on every roll day after April 2024, when the EIA stopped publishing
+futures prices.
+
 ## Method
 
 1. **Events**: fresh Donchian breakouts for windows of 10 to 120 sessions. The breakout is known at the close that
@@ -96,33 +107,33 @@ trading result is also reported at 0x, 2x and 4x these costs.
    with time-series momentum (sign of the 12-month change) and an always-in Donchian rule, and each breakout portfolio
    is regressed on time-series momentum with Newey-West errors.
 6. **Holdout**: the last 15% of sessions (2021-02-01 to 2026-07-10) are excluded from all of the above and used once
-   at the end. They were scored a second time on 25 December 2026, when the costs of rolls were added; no rule or
-   setting was changed.
+   at the end. They were scored twice more on 25 December 2026, when the costs of rolls were added and when the
+   missing returns of WTI and heating oil were filled in ([Corrections](#corrections)); no rule or setting was changed.
 
 ## Results
 
 All numbers come from `python momentum_analysis.py` (about three minutes); the console output is saved in
 `results/run_log.txt`. Expectancy is in units of the barrier volatility.
 
-### Which breakouts succeed (layer A: 147,507 breakouts, all windows)
+### Which breakouts succeed (layer A: 147,497 breakouts, all windows)
 
 | context | trades | success | 95% interval | expectancy | 95% interval |
 |---|---|---|---|---|---|
-| with the 12-month trend, 1990-2021 | 102,178 | 52.8% | 51.4-54.3% | +0.06 | -0.02 to +0.14 |
-| against the 12-month trend, 1990-2021 | 45,328 | 47.1% | 45.5-48.6% | -0.20 | -0.29 to -0.12 |
-| with the trend, holdout 2021-2026 | 19,055 | 52.2% | 48.3-56.1% | +0.05 | -0.14 to +0.25 |
-| against the trend, holdout 2021-2026 | 8,368 | 46.2% | 41.9-50.2% | -0.23 | -0.45 to -0.03 |
+| with the 12-month trend, 1990-2021 | 102,207 | 52.8% | 51.4-54.3% | +0.06 | -0.02 to +0.14 |
+| against the 12-month trend, 1990-2021 | 45,289 | 46.9% | 45.4-48.5% | -0.21 | -0.30 to -0.13 |
+| with the trend, holdout 2021-2026 | 19,103 | 52.0% | 48.0-55.8% | +0.04 | -0.16 to +0.24 |
+| against the trend, holdout 2021-2026 | 8,342 | 46.3% | 41.9-50.5% | -0.22 | -0.45 to -0.01 |
 
 Intervals come from a bootstrap of whole calendar quarters, so breakouts on the same day in correlated markets are not
 counted as independent.
 
-- **Volatility and correlation.** Success is 51.5%, 50.8% and 50.7% in the low, middle and high volatility terciles,
-  and 50.2-51.6% across correlation terciles, all with overlapping intervals (`success_by_vol.csv`). The success map
-  that uses them gains 0.06% in out-of-sample log loss over the base rate, an interval that includes zero.
-- **Window.** Longer windows succeed slightly more often (52-53% at 80-120 sessions, 49-51% at 10-40); the best window
-  of the grid, 120 sessions, has a deflated Sharpe ratio of 90.3%, below the usual 95% bar, and the probability of
-  backtest overfitting across the grid is 10.0%.
-- **Sectors.** Energy breakouts do best (53.4%), softs and metals worst (49.3% and 49.5%); only softs have an
+- **Volatility and correlation.** Success is 51.3%, 50.8% and 50.8% in the low, middle and high volatility terciles,
+  and 50.3-51.3% across correlation terciles, all with overlapping intervals (`success_by_vol.csv`). The success map
+  that uses them gains 0.08% in out-of-sample log loss over the base rate, an interval that includes zero.
+- **Window.** Longer windows succeed slightly more often (52-53% at 80-120 sessions, 50-51% at 10-40); the best window
+  of the grid, 120 sessions, has a deflated Sharpe ratio of 90.2%, below the usual 95% bar, and the probability of
+  backtest overfitting across the grid is 7.1%.
+- **Sectors.** Energy breakouts do best (53.0%), softs and metals worst (49.3% and 49.5%); only softs have an
   expectancy interval below zero.
 - **Barriers.** 52% of trades hit the profit barrier and 48% the loss barrier; the 40-session time limit is almost
   never reached, because the barriers are 2 daily sigmas away.
@@ -131,30 +142,30 @@ counted as independent.
 
 | strategy | 1990-2021 | 2021-2026 | at 2x costs, 1990-2021 |
 |---|---|---|---|
-| time-series momentum, 12 months | **0.87** | **0.71** | 0.73 |
-| Donchian 40, always in the market | 0.62 | 0.28 | 0.50 |
-| Donchian 40 breakouts, 2-sigma barriers (the default) | 0.19 | 0.38 | -0.11 |
-| the same, only breakouts with the 12-month trend | 0.44 | 0.63 | 0.19 |
-| breakouts with the trend, barriers 2 sigma x sqrt(20), 120 days | 0.63 | 0.64 | 0.55 |
-| breakouts with the trend, stop 2 sigma x sqrt(10), no target, 60 days | 0.68 | 0.57 | 0.59 |
+| time-series momentum, 12 months | **0.87** | **0.70** | 0.73 |
+| Donchian 40, always in the market | 0.62 | 0.27 | 0.51 |
+| Donchian 40 breakouts, 2-sigma barriers (the default) | 0.19 | 0.34 | -0.11 |
+| the same, only breakouts with the 12-month trend | 0.45 | 0.56 | 0.19 |
+| breakouts with the trend, barriers 2 sigma x sqrt(20), 120 days | 0.67 | 0.68 | 0.58 |
+| breakouts with the trend, stop 2 sigma x sqrt(10), no target, 60 days | 0.69 | 0.59 | 0.60 |
 
 All four barrier designs, with and without the trend filter, are in `barrier_designs.csv`; the filter improves every
 design in both periods. None was chosen on the holdout.
 
-- **Rolls cost time-series momentum as much as its trades.** Its Sharpe ratio is 1.01 and 0.83 without costs, 0.94 and
-  0.77 after the costs of trades, and 0.87 and 0.71 after those of rolls as well.
+- **Rolls cost time-series momentum as much as its trades.** Its Sharpe ratio is 1.01 and 0.82 without costs, 0.94 and
+  0.76 after the costs of trades, and 0.87 and 0.70 after those of rolls as well.
 - **Breakouts are momentum.** Regressed on time-series momentum, the breakout portfolios with the trend have
-  correlations of 0.58-0.85 and alphas between -0.06 and +0.19 in Sharpe units, with t statistics between -0.4 and
-  0.5 in both periods (`alpha_vs_tsmom.csv`).
+  correlations of 0.58-0.85 and alphas between -0.05 and +0.13 in Sharpe units, with t statistics between -0.3 and
+  0.4 in both periods (`alpha_vs_tsmom.csv`).
 - **Sizing rules.** On CPCV paths the success-map filter (trade only cells above 55%) raises the Sharpe ratio of the
-  default trades from 0.20 to 0.23 on average and beats them on 71% of paths, at 27% of the exposure; on the holdout it
-  doubles it (0.33 to 0.74, 25% exposure). Fractional Kelly on the lower Wilson bound never bets, because no cell has
-  a lower bound above break-even, whatever the fraction.
-- **Sensitivity.** The filter depends on its threshold: at 52% it keeps 56% of the trades and lifts the mean CPCV
-  Sharpe ratio to 0.44 (better than all trades on every path), at 58% it keeps under 1% of them and loses (-0.08).
-  A low threshold mostly drops the cells of breakouts against the trend, which is the effect above. The probability
-  of backtest overfitting is 9.5-11.0% with 8, 10 or 12 blocks and 30% with 6 blocks (only 20 splits), and the
-  120-day window is the most frequent in-sample winner for every number of blocks (`sensitivity.csv`).
+  default trades from 0.19 to 0.25 on average and beats them on 57% of paths, at 28% of the exposure; on the holdout
+  it more than doubles it (0.29 to 0.74, 21% exposure). Fractional Kelly on the lower Wilson bound never bets, because
+  no cell has a lower bound above break-even, whatever the fraction.
+- **Sensitivity.** The filter depends on its threshold: at 52% it keeps 57% of the trades and lifts the mean CPCV
+  Sharpe ratio to 0.49 (better than all trades on every path), at 58% it keeps 2% of them and earns little (0.08). A
+  low threshold mostly drops the cells of breakouts against the trend, which is the effect above. The probability of
+  backtest overfitting is 7.1-10.3% with 8, 10 or 12 blocks and 30% with 6 blocks (only 20 splits), and the 120-day
+  window is the most frequent in-sample winner for every number of blocks (`sensitivity.csv`).
 
 ### Where the risk sits (variance clock)
 
@@ -164,10 +175,10 @@ instead of calendar days, each regime's share of the risk is its days times its 
 | regime | share of days | share of variance | rate of the clock |
 |---|---|---|---|
 | low volatility (each market against its own past) | 36% | 21% | 0.58 |
-| middle volatility | 28% | 25% | 0.90 |
+| middle volatility | 29% | 26% | 0.90 |
 | high volatility | 35% | 53% | 1.52 |
 | low cross-market correlation (mean 0.11) | 32% | 26% | 0.80 |
-| middle correlation (mean 0.14) | 31% | 29% | 0.96 |
+| middle correlation (mean 0.15) | 31% | 30% | 0.96 |
 | high correlation (mean 0.19) | 37% | 45% | 1.21 |
 
 For volatility, half of a market's risk accrues in a third of its days, which is what per-market volatility scaling
@@ -191,10 +202,27 @@ equally often in all of these regimes, so the regimes are a question for sizing 
 - Layer A pools breakouts across windows, and the same move triggers several windows; the bootstrap intervals, not the
   Wilson intervals, are the ones to read.
 - Time-series momentum and the breakouts are evaluated on the same 27 markets with simple equal-risk weights and daily
-  rebalancing of the volatility scaling, whose costs are not charged. With them time-series momentum would have 0.86
-  and 0.70.
-- The Sepp file has no return for WTI and heating oil on the day after a contract expires, about 12 days a year each.
-  Filled from the EIA's contract prices, the Sharpe ratio of time-series momentum changes by less than 0.01.
+  rebalancing of the volatility scaling, whose costs are not charged. With them time-series momentum would have 0.85
+  and 0.69.
+- After April 2024 the missing roll-day returns of WTI and heating oil, about 12 a year each, cannot be filled from the
+  EIA and count as zero.
+
+## Corrections
+
+**25 December 2026.** Two corrections; no rule or setting of the strategies changed, and the holdout was scored again
+after each. First the costs of rolls were charged; [Results](#results) shows their effect. Then the returns of WTI and
+heating oil that the Sepp file lacks were filled in ([Data](#data)). This is what the second one changed (1990-2021 /
+holdout):
+
+| Measure | Before | Now |
+|---|---|---|
+| Success of breakouts with the 12-month trend | 52.8% / 52.2% | 52.8% / 52.0% |
+| Success of breakouts against the 12-month trend | 47.1% / 46.2% | 46.9% / 46.3% |
+| Sharpe: default breakouts | 0.19 / 0.38 | 0.19 / 0.34 |
+| Sharpe: breakouts with the trend, 20-day horizon | 0.63 / 0.64 | 0.67 / 0.68 |
+| Sharpe: time-series momentum, 12 months | 0.87 / 0.71 | 0.87 / 0.70 |
+
+No conclusion changed.
 
 ## Usage
 

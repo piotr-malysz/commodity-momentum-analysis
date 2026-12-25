@@ -1,3 +1,5 @@
+import hashlib
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -157,3 +159,25 @@ def test_pbo_is_low_when_one_trial_is_always_best_and_high_for_noise():
     assert (lam_good <= 0).mean() == 0.0 and set(winners) == {"t0"}
     # with no skill, the in-sample winner is a coin flip out of sample: PBO near one half on average
     assert 0.3 < np.mean(pbos) < 0.7
+
+
+def test_roll_returns_are_those_of_one_contract():
+    assert hashlib.sha256(ma.ROLL_RETURNS.read_bytes()).hexdigest() == "d5b5e33886e57e9dd1adc37747f4ae3ce0da03dbd1b8b71c5517b343b469cb26"
+    table = pd.read_csv(ma.ROLL_RETURNS, parse_dates=["date"]).set_index(["date", "market"])
+    assert (table[["settlement", "before"]] > 0).all().all() and not table.index.duplicated().any()
+    # 1 March 2022: the April ULSD contract went from 2.931 (contract 2 on 28 February) to 3.151 (contract 1)
+    day = table.loc[(pd.Timestamp("2022-03-01"), "HO1 Comdty")]
+    assert day.kind == "roll" and (day.before, day.settlement) == (2.931, 3.151)
+
+
+def test_the_missing_move_is_added_once_and_stays_in_the_price():
+    idx = pd.DatetimeIndex(["2022-02-25", "2022-02-28", "2022-03-01", "2022-03-02"])
+    raw = pd.DataFrame({"HO1 Comdty": [100.0, 102.0, 102.0, 110.0], "NG1 Comdty": [50.0, 51.0, 51.0, 52.0]}, index=idx)
+    filled = ma.fill_roll_days(raw)
+    before, after = raw.pct_change(), filled.pct_change()
+    # ULSD rolled on 1 March; the day before and the day after keep the return of the file
+    assert before.loc["2022-03-01", "HO1 Comdty"] == 0
+    assert after.loc["2022-03-01", "HO1 Comdty"] == pytest.approx(3.151 / 2.931 - 1)
+    np.testing.assert_allclose(after["HO1 Comdty"].iloc[[1, 3]], before["HO1 Comdty"].iloc[[1, 3]])
+    # gas repeats its price as well, but the table has no return for it
+    pd.testing.assert_series_equal(filled["NG1 Comdty"], raw["NG1 Comdty"])

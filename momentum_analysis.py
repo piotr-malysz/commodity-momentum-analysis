@@ -71,6 +71,8 @@ SEPP_URL = ("https://raw.githubusercontent.com/ArturSepp/TrendFollowingSystems/"
             "6d886c6aa755ab28354ff99d95e2ed6f3ba872b6/src/trendfollowing/"
             "resources/futures/tf_system_data_prices.csv")
 SEPP_SHA256 = ("454c0292dea4d817526042ff10db9e7b35b6c5c1ebb210f97ca97a449a739ace")
+# Settlements behind the returns that the Sepp file lacks for WTI, heating oil and RBOB (EIA, contracts 1 and 2).
+ROLL_RETURNS = Path(__file__).with_name("roll_returns.csv")
 # name: (column in the Sepp file, sector)
 SEPP_UNIVERSE = {
     "wti_crude": ("CL1 Comdty", "energy"), "brent_crude": ("CO1 Comdty", "energy"),
@@ -229,7 +231,23 @@ def fetch_adjusted_closes() -> pd.DataFrame:
         if not ok():
             raise RuntimeError(f"checksum mismatch for {SEPP_URL}")
     df = pd.read_csv(path, index_col=0, parse_dates=True)
-    return df.sort_index()
+    return fill_roll_days(df.sort_index())
+
+
+def fill_roll_days(prices: pd.DataFrame, path: Path = ROLL_RETURNS) -> pd.DataFrame:
+    """Prices with the moves put back that the Sepp file leaves out.
+
+    On the first session after a contract expires the file repeats the last price of WTI, heating oil and RBOB, so the
+    move of that day is missing from every later price; mostly before 1994 the same happens on some days around the
+    expiry. The table holds the EIA's settlement of the contract on such a day and on the session before: contract 1
+    over contract 2 after an expiry (``kind`` roll), contract 1 over contract 1 otherwise. Every price from that day on
+    is scaled by the ratio of the two."""
+    table = pd.read_csv(path, parse_dates=["date"]).set_index("date")
+    out = prices.copy()
+    for col, t in table.groupby("market"):
+        if col in out.columns:
+            out[col] = out[col] * (t.settlement / t.before).reindex(out.index).fillna(1.0).cumprod()
+    return out
 
 
 def _read_eia_xls(path: Path) -> pd.DataFrame:
