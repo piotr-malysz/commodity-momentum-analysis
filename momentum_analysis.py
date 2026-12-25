@@ -12,7 +12,8 @@ Method and sources
   Sizing     CDF bet sizing and discretisation (AFML 10.3, 10.5), fractional Kelly on the lower Wilson bound,
              weighted Platt (1999) calibration fitted on out-of-fold predictions.
   Costs      sector assumptions (default data) or the Corwin and Schultz (2012) spread with its overnight
-             adjustment (Yahoo/EIA data); every trading result is repeated at 0x, 2x and 4x costs.
+             adjustment (Yahoo/EIA data), on every trade and every roll of a held contract; every trading result is
+             repeated at 0x, 2x and 4x costs.
   Contexts   12-month trend (Moskowitz, Ooi and Pedersen 2012; Goulding, Harvey and Mazzoleni 2023),
              carry (Miffre and Rallis 2007; Fuertes, Miffre and Rallis 2010).
   Rolls      Panama back-adjustment of EIA Contract 1 on exchange expiry rules, audited against Contract 2.
@@ -92,6 +93,9 @@ SEPP_UNIVERSE = {
 # the Corwin-Schultz estimator cannot be used; results are also reported at 2x and 4x these costs.
 SECTOR_COST_BPS = {"energy": 6.0, "metals": 6.0, "grains": 8.0, "softs": 10.0, "livestock": 8.0}
 COST_MULT = 1.0
+# Rolls of the front contract per year. A roll closes the old contract and opens the new one, so it costs a round
+# trip. A position pays it in proportion to the sessions it is held.
+ROLLS_PER_YEAR = {"energy": 12, "metals": 6, "grains": 5, "softs": 5, "livestock": 6}
 # Slow trend for the turning-point context (Goulding, Harvey and Mazzoleni 2023): a breakout "with" the trend
 # points the same way as the 12-month price change at the signal, "against" it is a possible turning point.
 TREND_WIN = 252
@@ -569,7 +573,7 @@ def prepare_panel_synth(n_log: int = N_SYNTH_LOG, n_ene: int = N_SYNTH_ENE,
         mix = (beta * f_common + eps) / np.sqrt(beta**2 + 1.0)
         return mu + sig * mix
 
-    lvl, cost, basis, mode = {}, {}, {}, {}
+    lvl, cost, basis, mode, rolls = {}, {}, {}, {}, {}
     hi_o, lo_o, cl_o, tspr = {}, {}, {}, {}
     gap_flags = {}
 
@@ -599,6 +603,7 @@ def prepare_panel_synth(n_log: int = N_SYNTH_LOG, n_ene: int = N_SYNTH_ENE,
         gap_flags[name] = pd.Series(gap_mask, index=idx)
         basis[name] = pd.Series(np.nan, index=idx)
         mode[name] = "log"
+        rolls[name] = 0
 
     for j in range(n_ene):
         name = f"energy_{j+1}"
@@ -618,6 +623,7 @@ def prepare_panel_synth(n_log: int = N_SYNTH_LOG, n_ene: int = N_SYNTH_ENE,
         lvl[name] = adj
         basis[name] = (c2 - c1) / c1
         mode[name] = "diff"
+        rolls[name] = ROLLS_PER_YEAR["energy"]
         c1v = c1.values
         rng_intra = np.abs(rng.standard_normal(T)) * sig * c1v * 0.7
         h_e = (c1v + rng_intra) * (1 + spread / 2)
@@ -638,7 +644,7 @@ def prepare_panel_synth(n_log: int = N_SYNTH_LOG, n_ene: int = N_SYNTH_ENE,
         cost[c] = cs[c]
 
     return {"lvl": pd.DataFrame(lvl), "cost": pd.DataFrame(cost),
-            "basis": pd.DataFrame(basis), "mode": mode,
+            "basis": pd.DataFrame(basis), "mode": mode, "rolls": rolls,
             "true_spread": pd.DataFrame(tspr),
             "high": hi_df, "low": lo_df, "close_raw": cl_df,
             "gap_flags": pd.DataFrame(gap_flags), "eia_raw": {}}
@@ -698,6 +704,7 @@ def prepare_panel_sepp() -> dict:
     return {"lvl": lvl, "cost": pd.DataFrame(cost).reindex(idx),
             "basis": pd.DataFrame(np.nan, index=idx, columns=lvl.columns),
             "mode": {c: "log" for c in lvl.columns}, "true_spread": None,
+            "rolls": {c: ROLLS_PER_YEAR[sector[c]] for c in lvl.columns},
             "high": empty, "low": empty, "close_raw": empty,
             "gap_flags": None, "eia_raw": {}, "sector": sector}
 
@@ -790,6 +797,8 @@ def prepare_panel_real() -> dict:
             "cost": pd.DataFrame(acc["cost"]).reindex(idx),
             "basis": pd.DataFrame(acc["basis"]).reindex(idx),
             "mode": acc["mode"], "true_spread": None,
+            # the EIA's markets are energy; the others are in SEPP_UNIVERSE under the same names
+            "rolls": {c: ROLLS_PER_YEAR[SEPP_UNIVERSE.get(c, ("", "energy"))[1]] for c in lvl.columns},
             "high": pd.DataFrame(hi).reindex(idx),
             "low": pd.DataFrame(lo).reindex(idx),
             "close_raw": pd.DataFrame(cl).reindex(idx),
@@ -1001,14 +1010,16 @@ def _trend(slow0: float, side: int) -> str:
 def _attach_features(ev: pd.DataFrame, mkt: str, vol_ter: pd.Series,
                      corr_ter: pd.Series, cost: pd.Series,
                      basis: pd.Series, slow: pd.Series | None = None,
-                     sector: str = "") -> pd.DataFrame:
+                     sector: str = "", rolls: float = 0.0) -> pd.DataFrame:
+    """Market, regimes and contexts known at the signal, and the cost of the trade: one round trip, and one more for
+    every roll expected while it is held (``rolls`` per year)."""
     ev = ev.copy()
     ev["market"] = mkt
     ev["sector"] = sector
     known = ev["t_sig"] if "t_sig" in ev else ev["t0"]
     ev["vol_ter"] = vol_ter.reindex(known).values
     ev["corr_ter"] = corr_ter.reindex(known).values
-    ev["cost"] = cost.reindex(ev["t0"]).values
+    ev["cost"] = cost.reindex(ev["t0"]).values * (1.0 + rolls * ev["dur"].to_numpy() / 252.0)
     b0 = basis.reindex(known).values
     ev["basis0"] = b0
     ev["basis_state"] = np.where(np.isnan(b0), "none",
@@ -1064,7 +1075,7 @@ def build_events(panel: dict) -> pd.DataFrame:
             ev["window"] = n
             ev = _attach_features(ev, mkt, vol_ter, corr_ter_all,
                                   cost[mkt], basis[mkt], s.diff(TREND_WIN),
-                                  panel.get("sector", {}).get(mkt, ""))
+                                  panel.get("sector", {}).get(mkt, ""), panel["rolls"][mkt])
             rows.append(ev)
     return _finalize(rows)
 
@@ -1090,7 +1101,7 @@ def sequential_events(panel: dict, n: int = BAND_WINDOW, pt: float = PT_MULT, sl
         ev["weight"] = avg_uniqueness(s.index, ev).values
         ev = _attach_features(ev, mkt, vol_ter, corr_ter_all,
                               cost[mkt], basis[mkt], s.diff(TREND_WIN),
-                              panel.get("sector", {}).get(mkt, ""))
+                              panel.get("sector", {}).get(mkt, ""), panel["rolls"][mkt])
         rows.append(ev)
     return _finalize(rows)
 
@@ -1423,7 +1434,7 @@ def deflated_sharpe(returns: pd.DataFrame) -> dict:
 
 def _daily_flows(lvl: pd.DataFrame, ev: pd.DataFrame) -> pd.DataFrame:
     """Daily P&L per market of a set of trades, each sized to unit risk (1 / daily volatility at entry), with the
-    round-trip cost charged on the first day."""
+    cost of the round trip and of the rolls charged on the first day."""
     idx = lvl.index
     pos = {t: i for i, t in enumerate(idx)}
     col = {c: j for j, c in enumerate(lvl.columns)}
@@ -1912,15 +1923,18 @@ def audit_real_rolls(panel: dict, out_dir: Path) -> None:
 COST_MULTS = (0.0, 1.0, 2.0, 4.0)
 
 
-def _signal_portfolio(lvl: pd.DataFrame, cost: pd.DataFrame, signal: pd.DataFrame, mult: float) -> pd.Series:
+def _signal_portfolio(lvl: pd.DataFrame, cost: pd.DataFrame, signal: pd.DataFrame, mult: float,
+                      rolls: dict) -> pd.Series:
     """Daily P&L of an equal-risk portfolio: each market holds signal/sigma (signal known at the previous close),
-    pays half its round-trip cost per unit of signal traded; the portfolio averages the markets with a position."""
+    pays half its round-trip cost per unit of signal traded and a round trip per roll of the position it holds
+    (``rolls`` per year); the portfolio averages the markets with a position."""
     ret = panel_returns(lvl)
     vol = ret.ewm(span=SPAN_VOL, min_periods=SPAN_VOL).std().shift(1)
     sig = signal.shift(1)
     pos = sig / vol
     trade = sig.diff().abs().fillna(sig.abs())
-    pnl = pos * ret - mult * trade * cost.reindex(lvl.index) / 2.0 / vol
+    held = sig.abs() * pd.Series(rolls, dtype=float).reindex(lvl.columns) / 252.0
+    pnl = pos * ret - mult * (trade / 2.0 + held) * cost.reindex(lvl.index) / vol
     live = pnl.notna() & sig.ne(0)
     return pnl.where(live).mean(axis=1).dropna()
 
@@ -1941,8 +1955,8 @@ def benchmark_portfolios(panel: dict, start: pd.Timestamp | None, out_dir: Path)
     rows = []
     for mult in COST_MULTS:
         series = {
-            "TSMOM 12 months": _signal_portfolio(lvl, cost, tsmom, mult),
-            f"Donchian {BAND_WINDOW}, always in": _signal_portfolio(lvl, cost, donch, mult),
+            "TSMOM 12 months": _signal_portfolio(lvl, cost, tsmom, mult, panel["rolls"]),
+            f"Donchian {BAND_WINDOW}, always in": _signal_portfolio(lvl, cost, donch, mult, panel["rolls"]),
             f"Donchian {BAND_WINDOW} breakouts, triple barrier": (
                 _daily_flows(lvl, strat.assign(cost=strat["cost"] * mult)).sum(axis=1) / lvl.shape[1]),
         }
@@ -2023,12 +2037,12 @@ def alpha_vs_tsmom(panel: dict, start: pd.Timestamp | None, out_dir: Path) -> pd
     """Do breakouts add anything to 12-month time-series momentum? Correlation and Newey-West alpha of each
     breakout portfolio on the TSMOM portfolio, research window and holdout, at the assumed costs."""
     lvl, cost = panel["lvl"], panel["cost"]
-    tsmom = _signal_portfolio(lvl, cost, np.sign(lvl.diff(TREND_WIN)), 1.0)
+    tsmom = _signal_portfolio(lvl, cost, np.sign(lvl.diff(TREND_WIN)), 1.0, panel["rolls"])
     hi = lvl.rolling(BAND_WINDOW).max().shift(1)
     lo = lvl.rolling(BAND_WINDOW).min().shift(1)
     donch = pd.DataFrame(np.select([lvl > hi, lvl < lo], [1.0, -1.0], np.nan), index=lvl.index,
                          columns=lvl.columns).ffill().fillna(0.0)
-    series = {f"Donchian {BAND_WINDOW}, always in": _signal_portfolio(lvl, cost, donch, 1.0)}
+    series = {f"Donchian {BAND_WINDOW}, always in": _signal_portfolio(lvl, cost, donch, 1.0, panel["rolls"])}
     for name, (pt, sl, h) in BARRIER_DESIGNS.items():
         ev = sequential_events(panel, BAND_WINDOW, pt, sl, h)
         series[f"breakouts, {name}"] = _daily_flows(lvl, ev).sum(axis=1) / lvl.shape[1]

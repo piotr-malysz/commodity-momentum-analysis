@@ -68,12 +68,34 @@ def test_signal_portfolio_charges_half_a_round_trip_per_unit_traded():
     rng = np.random.default_rng(1)
     lvl = pd.DataFrame({"a": np.cumsum(rng.normal(0, 0.01, len(idx)))}, index=idx)
     flip = pd.DataFrame({"a": np.where(np.arange(len(idx)) % 2 == 0, 1.0, -1.0)}, index=idx)
-    free = ma._signal_portfolio(lvl, pd.DataFrame({"a": 0.0}, index=idx), flip, 1.0)
-    costly = ma._signal_portfolio(lvl, pd.DataFrame({"a": 0.001}, index=idx), flip, 1.0)
+    free = ma._signal_portfolio(lvl, pd.DataFrame({"a": 0.0}, index=idx), flip, 1.0, {"a": 0})
+    costly = ma._signal_portfolio(lvl, pd.DataFrame({"a": 0.001}, index=idx), flip, 1.0, {"a": 0})
     vol = lvl.diff().ewm(span=ma.SPAN_VOL, min_periods=ma.SPAN_VOL).std().shift(1)["a"]
     # every day the signal flips: two units traded, i.e. one round trip of 10 bp, divided by sigma
     expected = (2 * 0.001 / 2 / vol).reindex(free.index)
     np.testing.assert_allclose((free - costly).to_numpy(), expected.to_numpy(), rtol=1e-9)
+
+
+def test_signal_portfolio_pays_a_round_trip_per_roll_of_the_position_it_holds():
+    idx = pd.bdate_range("2020-01-01", periods=400)
+    rng = np.random.default_rng(1)
+    lvl = pd.DataFrame({"a": np.cumsum(rng.normal(0, 0.01, len(idx)))}, index=idx)
+    hold = pd.DataFrame({"a": -1.0}, index=idx)
+    cost = pd.DataFrame({"a": 0.001}, index=idx)
+    never = ma._signal_portfolio(lvl, cost, hold, 1.0, {"a": 0})
+    monthly = ma._signal_portfolio(lvl, cost, hold, 1.0, {"a": 12})
+    vol = lvl.diff().ewm(span=ma.SPAN_VOL, min_periods=ma.SPAN_VOL).std().shift(1)["a"]
+    # a short position held all year rolls 12 times: 12 round trips of 10 bp, spread over 252 sessions
+    np.testing.assert_allclose((never - monthly).to_numpy(), (12 * 0.001 / 252 / vol).reindex(never.index), rtol=1e-9)
+
+
+def test_trade_cost_includes_the_rolls_of_the_holding_period():
+    idx = pd.bdate_range("2020-01-01", periods=60)
+    ev = pd.DataFrame({"t_sig": idx[[1, 1]], "t0": idx[[2, 2]], "t1": idx[[4, 44]], "side": [1, 1], "dur": [2, 42]})
+    flat = pd.Series(1.0, index=idx)
+    out = ma._attach_features(ev, "oil", flat, flat, 0.001 * flat, np.nan * flat, rolls=12)
+    # 42 sessions are two of the 12 months of a year: the round trip of the trade and two rolls
+    np.testing.assert_allclose(out["cost"], [0.001 * (1 + 12 * 2 / 252), 0.003])
 
 
 def test_ols_alpha_finds_no_alpha_in_a_copy_and_alpha_in_a_shifted_copy():
@@ -99,6 +121,7 @@ def test_sepp_panel_uses_sector_costs_and_the_common_window(monkeypatch):
     assert panel["cost"]["sugar"].iloc[0] == pytest.approx(ma.SECTOR_COST_BPS["softs"] / 1e4)
     np.testing.assert_allclose(panel["lvl"]["gold"].to_numpy(), np.log(raw["GC1 Comdty"].iloc[10:]).to_numpy())
     assert panel["sector"] == {"wti": "energy", "gold": "metals", "sugar": "softs"}
+    assert panel["rolls"] == {"wti": 12, "gold": 6, "sugar": 5}
 
 
 def test_wider_barriers_reach_the_time_limit_more_often():

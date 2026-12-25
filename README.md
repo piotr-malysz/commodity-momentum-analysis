@@ -10,18 +10,18 @@ Breakouts with the trend succeed more often than those against it, also on the h
 
 ## Key results
 
-27 back-adjusted commodity futures; research window 1990-2021, a 15 % holdout 2021-2026 touched once; Sharpe ratios
-after the assumed costs, equal risk per market.
+27 back-adjusted commodity futures; research window 1990-2021, a 15 % holdout 2021-2026 scored once, and again when
+roll costs were added; Sharpe ratios after the assumed costs of trades and rolls, equal risk per market.
 
 | Measure | 1990-2021 | Holdout 2021-2026 |
 |---|---|---|
 | Breakout success with the 12-month trend | 52.8 % | 52.2 % |
 | Breakout success against the 12-month trend | 47.1 % | 46.2 % |
-| Sharpe: default breakouts, 2-sigma barriers | 0.24 | 0.43 |
-| Sharpe: breakouts with the trend, barriers scaled to a 20-day horizon | 0.68 | 0.68 |
-| Sharpe: time-series momentum, 12 months | **0.94** | **0.77** |
+| Sharpe: default breakouts, 2-sigma barriers | 0.19 | 0.38 |
+| Sharpe: breakouts with the trend, barriers scaled to a 20-day horizon | 0.63 | 0.64 |
+| Sharpe: time-series momentum, 12 months | **0.87** | **0.71** |
 
-Success is 50.8-51.5 % in every volatility tercile, and a success map built on the regimes improves out-of-sample log
+Success is 50.7-51.5 % in every volatility tercile, and a success map built on the regimes improves out-of-sample log
 loss over the base rate by 0.06 % (95 % interval -0.06 % to +0.18 %). The horizon-scaled breakouts with the trend
 correlate 0.79-0.85 with 12-month momentum and have no alpha on it (t between -0.4 and 0.1).
 
@@ -53,5 +53,5 @@ low-correlation third.
 Back-adjusted Bloomberg generic contracts from
 [ArturSepp/TrendFollowingSystems](https://github.com/ArturSepp/TrendFollowingSystems), downloaded from a pinned commit
 and checked with SHA-256; the alternative panel uses Yahoo Finance and EIA. Downloads are stored in `data/` (ignored
-by git). Costs are assumed by sector and every result is also reported at 0x, 2x and 4x them. For research and
-education only, not investment advice. Code: MIT.
+by git). Costs of trades and rolls are assumed by sector and every result is also reported at 0x, 2x and 4x them. For
+research and education only, not investment advice. Code: MIT.
