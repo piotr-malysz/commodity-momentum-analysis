@@ -136,6 +136,23 @@ def test_wider_barriers_reach_the_time_limit_more_often():
     assert (wide["barrier"] == "V").mean() > 0.9 > (tight["barrier"] == "V").mean()
 
 
+def test_a_breakout_that_is_filtered_out_does_not_keep_the_market_busy():
+    rng = np.random.default_rng(3)
+    idx = pd.bdate_range("2000-01-03", periods=4000)
+    lvl = pd.DataFrame(np.cumsum(rng.normal(0, 0.01, (4000, 3)), axis=0), index=idx, columns=["oil", "gold", "corn"])
+    zero = pd.DataFrame(0.0, index=idx, columns=lvl.columns)
+    panel = {"lvl": lvl, "cost": zero, "basis": zero, "mode": dict.fromkeys(lvl, "log"), "rolls": dict.fromkeys(lvl, 0.0)}
+    after, first = (ma.sequential_events(panel, 40, 9.0, 9.0, 120, trend_first=x) for x in (False, True))
+    for ev in (after, first):
+        for _, one in ev.groupby("market"):
+            assert (one["t0"].iloc[1:].to_numpy() > one["t1"].iloc[:-1].to_numpy()).all()  # one trade at a time
+    assert (first["trend"] == "with").all()
+    against, kept = after[after["trend"] == "against"], set(zip(after["market"], after["t0"]))
+    freed = [any((against["market"] == m) & (against["t0"] <= t0) & (against["t1"] >= t0))
+             for m, t0 in zip(first["market"], first["t0"]) if (m, t0) not in kept]
+    assert sum(freed) > 5  # breakouts with the trend that a trade against it had blocked
+
+
 def test_overnight_adjustment_brings_gap_days_back_to_the_level_of_days_without_gaps():
     panel = ma.prepare_panel_synth(n_log=3, n_ene=1, T=2500)
     ov = ma.overnight_validation(panel)

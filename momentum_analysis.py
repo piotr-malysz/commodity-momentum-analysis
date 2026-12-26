@@ -1099,7 +1099,10 @@ def build_events(panel: dict) -> pd.DataFrame:
 
 
 def sequential_events(panel: dict, n: int = BAND_WINDOW, pt: float = PT_MULT, sl: float = SL_MULT,
-                      h: int = H_VERT) -> pd.DataFrame:
+                      h: int = H_VERT, trend_first: bool = False) -> pd.DataFrame:
+    """One trade at a time per market. A breakout during an open trade is skipped, whether that trade is later kept by
+    a filter or not. With ``trend_first`` the breakouts against the 12-month trend are dropped before this rule, so a
+    breakout that nobody trades does not keep its market busy."""
     lvl, cost, basis = panel["lvl"], panel["cost"], panel["basis"]
     corr_ter_all = corr_tercile(panel)
     rows = []
@@ -1108,6 +1111,9 @@ def sequential_events(panel: dict, n: int = BAND_WINDOW, pt: float = PT_MULT, sl
         trgt = get_daily_vol(s)
         vol_ter = tercile_vs_past(_relative_vol(panel, mkt, trgt))
         ev = apply_triple_barrier(s, donchian_events(s, n), trgt, pt, sl, h)
+        if trend_first and not ev.empty:
+            slow = s.diff(TREND_WIN).reindex(ev["t_sig"])
+            ev = ev[[_trend(x, side) == "with" for x, side in zip(slow, ev["side"])]]
         if ev.empty:
             continue
         keep, busy = [], pd.Timestamp.min
@@ -1959,7 +1965,9 @@ def _signal_portfolio(lvl: pd.DataFrame, cost: pd.DataFrame, signal: pd.DataFram
 
 def benchmark_portfolios(panel: dict, start: pd.Timestamp | None, out_dir: Path) -> pd.DataFrame:
     """Time-series momentum (Moskowitz, Ooi and Pedersen 2012: sign of the 12-month change), an always-in Donchian
-    rule and the triple-barrier breakout trades of layer B, net of costs at 0x, 1x, 2x and 4x the assumed level."""
+    rule and the triple-barrier breakout trades of layer B, net of costs at 0x, 1x, 2x and 4x the assumed level.
+    Momentum trades at the close of its signal and the breakouts one session later, so momentum is also shown with
+    that delay."""
     lvl, cost = panel["lvl"], panel["cost"]
     tsmom = np.sign(lvl.diff(TREND_WIN))
     hi = lvl.rolling(BAND_WINDOW).max().shift(1)
@@ -1974,6 +1982,8 @@ def benchmark_portfolios(panel: dict, start: pd.Timestamp | None, out_dir: Path)
     for mult in COST_MULTS:
         series = {
             "TSMOM 12 months": _signal_portfolio(lvl, cost, tsmom, mult, panel["rolls"]),
+            "TSMOM 12 months, one session later": _signal_portfolio(lvl, cost, tsmom.shift(ENTRY_LAG), mult,
+                                                                    panel["rolls"]),
             f"Donchian {BAND_WINDOW}, always in": _signal_portfolio(lvl, cost, donch, mult, panel["rolls"]),
             f"Donchian {BAND_WINDOW} breakouts, triple barrier": (
                 _daily_flows(lvl, strat.assign(cost=strat["cost"] * mult)).sum(axis=1) / lvl.shape[1]),
@@ -2006,14 +2016,17 @@ BARRIER_DESIGNS = {
 
 
 def barrier_designs(panel: dict, start: pd.Timestamp | None, out_dir: Path) -> pd.DataFrame:
-    """Sharpe of the breakout trades for each barrier design, all breakouts and only those with the 12-month trend,
-    in the research window and the holdout, at 1x and 2x the assumed costs."""
+    """Sharpe of the breakout trades for each barrier design, all breakouts and only those with the 12-month trend, in
+    the research window and the holdout, at 1x and 2x the assumed costs. The trend filter is applied after and before
+    the rule of one trade at a time (``sequential_events``)."""
     lvl = panel["lvl"]
     end_research = start - pd.Timedelta(days=1) if start is not None else lvl.index[-1]
     rows = []
     for name, (pt, sl, h) in BARRIER_DESIGNS.items():
         ev = sequential_events(panel, BAND_WINDOW, pt, sl, h)
-        for subset, part in (("all breakouts", ev), ("with the 12-month trend", ev[ev["trend"] == "with"])):
+        for subset, part in (("all breakouts", ev), ("with the 12-month trend", ev[ev["trend"] == "with"]),
+                             ("with the 12-month trend, filter first",
+                              sequential_events(panel, BAND_WINDOW, pt, sl, h, trend_first=True))):
             for mult in (1.0, 2.0):
                 flows = _daily_flows(lvl, part.assign(cost=part["cost"] * mult)).sum(axis=1) / lvl.shape[1]
                 row = {"design": name, "trades": subset, "cost_mult": mult, "events": len(part),
@@ -2053,9 +2066,12 @@ def ols_alpha(y: pd.Series, x: pd.Series, lags: int = 20) -> dict:
 
 def alpha_vs_tsmom(panel: dict, start: pd.Timestamp | None, out_dir: Path) -> pd.DataFrame:
     """Do breakouts add anything to 12-month time-series momentum? Correlation and Newey-West alpha of each
-    breakout portfolio on the TSMOM portfolio, research window and holdout, at the assumed costs."""
+    breakout portfolio on the TSMOM portfolio, research window and holdout, at the assumed costs. The columns
+    ``_later`` repeat the alpha on momentum that trades one session after its signal, as the breakouts do."""
     lvl, cost = panel["lvl"], panel["cost"]
-    tsmom = _signal_portfolio(lvl, cost, np.sign(lvl.diff(TREND_WIN)), 1.0, panel["rolls"])
+    signal = np.sign(lvl.diff(TREND_WIN))
+    tsmom = _signal_portfolio(lvl, cost, signal, 1.0, panel["rolls"])
+    later = _signal_portfolio(lvl, cost, signal.shift(ENTRY_LAG), 1.0, panel["rolls"])
     hi = lvl.rolling(BAND_WINDOW).max().shift(1)
     lo = lvl.rolling(BAND_WINDOW).min().shift(1)
     donch = pd.DataFrame(np.select([lvl > hi, lvl < lo], [1.0, -1.0], np.nan), index=lvl.index,
@@ -2066,13 +2082,17 @@ def alpha_vs_tsmom(panel: dict, start: pd.Timestamp | None, out_dir: Path) -> pd
         series[f"breakouts, {name}"] = _daily_flows(lvl, ev).sum(axis=1) / lvl.shape[1]
         ev = ev[ev["trend"] == "with"]
         series[f"breakouts with the trend, {name}"] = _daily_flows(lvl, ev).sum(axis=1) / lvl.shape[1]
+        ev = sequential_events(panel, BAND_WINDOW, pt, sl, h, trend_first=True)
+        series[f"breakouts with the trend, filter first, {name}"] = _daily_flows(lvl, ev).sum(axis=1) / lvl.shape[1]
     periods = {"research": (lvl.index[0], start - pd.Timedelta(days=1) if start is not None else lvl.index[-1])}
     if start is not None:
         periods["holdout"] = (start, lvl.index[-1])
     rows = []
     for name, x in series.items():
         for period, (a, b) in periods.items():
-            rows.append({"strategy": name, "period": period, **ols_alpha(x.loc[a:b], tsmom.loc[a:b])})
+            same_delay = ols_alpha(x.loc[a:b], later.loc[a:b])
+            rows.append({"strategy": name, "period": period, **ols_alpha(x.loc[a:b], tsmom.loc[a:b]),
+                         "alpha_sharpe_later": same_delay["alpha_sharpe"], "alpha_t_later": same_delay["alpha_t"]})
     out = pd.DataFrame(rows)
     out.to_csv(out_dir / "alpha_vs_tsmom.csv", index=False)
     print("\n--- [ALPHA] Breakout portfolios regressed on 12-month TSMOM (unit volatility, Newey-West) ---")
@@ -2092,11 +2112,12 @@ def fig_summary(res_dir: Path, path: Path) -> None:
     rows = [("TSMOM 12 months", bench[bench["strategy"] == "TSMOM 12 months"]),
             ("Donchian 40, always in", bench[bench["strategy"].str.contains("always in")]),
             ("breakouts, 2-sigma barriers", bench[bench["strategy"].str.contains("triple barrier")])]
-    wide = bars[(bars["design"] == "2 sigma x sqrt(20), 120 days") & (bars["trades"] == "with the 12-month trend")]
+    wide = bars[bars["design"] == "2 sigma x sqrt(20), 120 days"].set_index("trades")
     sharpe = {name: (float(t.loc[t["period"] == "research", "sharpe"].iloc[0]),
                      float(t.loc[t["period"] == "holdout", "sharpe"].iloc[0])) for name, t in rows}
-    sharpe["breakouts with the trend,\nwide barriers"] = (float(wide["sharpe_research"].iloc[0]),
-                                                         float(wide["sharpe_holdout"].iloc[0]))
+    for subset, name in (("with the 12-month trend", "breakouts with the trend,\nwide barriers"),
+                         ("with the 12-month trend, filter first", "the same, trend filter first")):
+        sharpe[name] = (float(wide.loc[subset, "sharpe_research"]), float(wide.loc[subset, "sharpe_holdout"]))
     c_res, c_hold, ink, grid = "#2f6fae", "#c2571a", "#1f2933", "#e4e7eb"
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), gridspec_kw={"width_ratios": [1, 1.6]})
     ax = axes[0]

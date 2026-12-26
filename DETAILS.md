@@ -17,10 +17,11 @@ is the direction of the 12-month trend: breakouts with it succeed 52.8% of the t
 (Goulding, Harvey and Mazzoleni's turning points), and the split replicates on the 2021-2026 holdout (52.0% against
 46.3%). The default barriers, 2 daily volatilities away, close a trade after 7.7 sessions on average, which judges a
 months-long trend signal over a week; with barriers scaled to the holding horizon and only breakouts with the trend,
-the Sharpe ratio after costs rises from 0.19 to 0.67 in the research window and from 0.34 to 0.68 on the holdout.
-Even then, the breakouts are 12-month time-series momentum in another form: their correlation with it is 0.79-0.85
-and their alpha on it is zero (t between 0.0 and 0.4), and plain time-series momentum has the higher Sharpe ratio
-(0.87 and 0.70).
+the Sharpe ratio after costs rises from 0.19 to 0.67 in the research window. On the holdout it rises from 0.34 to 0.68
+or to 0.44, depending on whether a breakout against the trend blocks its market. Even then, the breakouts are 12-month
+time-series momentum in another form: their correlation with it is 0.79-0.86 and their alpha on it is zero (t between
+-0.7 and 0.4). Plain time-series momentum has a Sharpe ratio of 0.87 and 0.70, or 0.84 and 0.59 if it trades one session
+after its signal, as the breakouts do.
 
 ![Breakouts with and against the 12-month trend, and Sharpe ratios of the trend rules](results/fig9_summary.png)
 
@@ -32,7 +33,9 @@ and their alpha on it is zero (t between 0.0 and 0.4), and plain time-series mom
   the noise, in any window from 10 to 120 days.
 - **Size the exits to the signal.** Stops and targets 2 daily sigmas away turn a trend signal into a one-week trade
   that does not survive twice the assumed costs (Sharpe -0.11); with barriers scaled by the square root of a 10- or
-  20-day horizon, the breakouts with the trend keep a Sharpe of 0.51-0.58 at twice the costs.
+  20-day horizon, the breakouts with the trend keep a Sharpe of 0.50-0.58 at twice the costs.
+- **Decide what a rejected signal does.** Whether a breakout that is not traded still blocks its market looks like a
+  detail, but it moved the holdout Sharpe ratio of the slow designs by 0.2.
 - **A breakout system adds nothing to 12-month momentum** in this universe. If a book already runs time-series
   momentum, a Donchian overlay is the same exposure.
 - **Regimes matter for risk, not for picking trades.** With equal risk per market, the high-correlation third of days
@@ -101,11 +104,12 @@ futures prices.
    falling back to coarser cells below 30 effective events, Platt-calibrated on out-of-fold predictions. It is scored
    out of sample with purged K-fold against the base rate of the same training events, with a 95% interval from a
    bootstrap of calendar quarters.
-5. **Trading**: one trade at a time per market (layer B), position sized to equal risk, costs at entry. Sizing rules
-   (all trades, map above 55%, CDF sizing, fractional Kelly) are compared on CPCV paths. The window grid is checked
-   with PBO and the deflated Sharpe ratio. Four barrier designs and a filter for breakouts with the trend are compared
-   with time-series momentum (sign of the 12-month change) and an always-in Donchian rule, and each breakout portfolio
-   is regressed on time-series momentum with Newey-West errors.
+5. **Trading**: one trade at a time per market (layer B), position sized to equal risk, costs at entry. The trend
+   filter comes after this rule, so a breakout against the trend still blocks its market; the other order is
+   reported beside it. Sizing rules (all trades, map above 55%, CDF sizing, fractional Kelly) are compared on CPCV
+   paths. The window grid is checked with PBO and the deflated Sharpe ratio. Four barrier designs and a filter for
+   breakouts with the trend are compared with time-series momentum (sign of the 12-month change) and an always-in
+   Donchian rule, and each breakout portfolio is regressed on time-series momentum with Newey-West errors.
 6. **Holdout**: the last 15% of sessions (2021-02-01 to 2026-07-10) are excluded from all of the above and used once
    at the end. They were scored twice more on 25 December 2026, when the costs of rolls were added and when the
    missing returns of WTI and heating oil were filled in ([Corrections](#corrections)); no rule or setting was changed.
@@ -143,20 +147,33 @@ counted as independent.
 | strategy | 1990-2021 | 2021-2026 | at 2x costs, 1990-2021 |
 |---|---|---|---|
 | time-series momentum, 12 months | **0.87** | **0.70** | 0.73 |
+| the same, traded one session after its signal | 0.84 | 0.59 | 0.70 |
 | Donchian 40, always in the market | 0.62 | 0.27 | 0.51 |
 | Donchian 40 breakouts, 2-sigma barriers (the default) | 0.19 | 0.34 | -0.11 |
 | the same, only breakouts with the 12-month trend | 0.45 | 0.56 | 0.19 |
 | breakouts with the trend, barriers 2 sigma x sqrt(20), 120 days | 0.67 | 0.68 | 0.58 |
+| the same, trend filter first | 0.67 | 0.44 | 0.58 |
 | breakouts with the trend, stop 2 sigma x sqrt(10), no target, 60 days | 0.69 | 0.59 | 0.60 |
+| the same, trend filter first | 0.63 | 0.42 | 0.54 |
 
 All four barrier designs, with and without the trend filter, are in `barrier_designs.csv`; the filter improves every
-design in both periods. None was chosen on the holdout.
+design in both periods, in either order. None was chosen on the holdout.
 
+- **The order of the filter and of the one-trade rule.** A breakout against the trend is not traded. If the filter
+  comes after the rule of one trade at a time, it still keeps its market busy until its barriers would have ended
+  it, and the breakouts with the trend in that time are missed. If the filter comes first, they are traded: 2,694
+  trades instead of 2,222 for the 20-day horizon. In 1990-2021 the Sharpe ratios of the two orders differ by at most
+  0.06. On the holdout the two designs that hold trades for about ten weeks or more fall, from 0.68 to 0.44 and from
+  0.59 to 0.42; the two shorter ones stay at 0.55-0.56. The second order is the one a desk would use, so 0.44 is the
+  number to plan with.
+- **The same delay for momentum.** The breakouts are traded one session after their signal, time-series momentum at the
+  close of its signal. With the same delay it has 0.84 and 0.59.
 - **Rolls cost time-series momentum as much as its trades.** Its Sharpe ratio is 1.01 and 0.82 without costs, 0.94 and
   0.76 after the costs of trades, and 0.87 and 0.70 after those of rolls as well.
 - **Breakouts are momentum.** Regressed on time-series momentum, the breakout portfolios with the trend have
-  correlations of 0.58-0.85 and alphas between -0.05 and +0.13 in Sharpe units, with t statistics between -0.3 and
-  0.4 in both periods (`alpha_vs_tsmom.csv`).
+  correlations of 0.58-0.86 and alphas between -0.16 and +0.13 in Sharpe units, with t statistics between -0.7 and
+  0.4 in both periods and both orders of the rules. Against momentum with the same delay t lies between -0.3 and 0.9
+  (`alpha_vs_tsmom.csv`).
 - **Sizing rules.** On CPCV paths the success-map filter (trade only cells above 55%) raises the Sharpe ratio of the
   default trades from 0.19 to 0.25 on average and beats them on 57% of paths, at 28% of the exposure; on the holdout
   it more than doubles it (0.29 to 0.74, 21% exposure). Fractional Kelly on the lower Wilson bound never bets, because
@@ -209,6 +226,11 @@ equally often in all of these regimes, so the regimes are a question for sizing 
 
 ## Corrections
 
+**26 December 2026.** Two comparisons were added after the holdout had been scored: the trend filter applied before the
+rule of one trade at a time, and momentum traded one session after its signal. The numbers published before are the same,
+but the 0.68 of the breakouts on the holdout turned out to depend on the order of the two rules (0.44 in the other one),
+and the texts now say so.
+
 **25 December 2026.** Two corrections; no rule or setting of the strategies changed, and the holdout was scored again
 after each. First the costs of rolls were charged; [Results](#results) shows their effect. Then the returns of WTI and
 heating oil that the Sepp file lacks were filled in ([Data](#data)). This is what the second one changed (1990-2021 /
@@ -249,7 +271,7 @@ Settings are module-level constants at the top of `momentum_analysis.py` (`SEPP_
 | `trend_overall.csv`, `trend_context.csv`, `trend_by_vol.csv`, `holdout_trend.csv` | The turning-point split |
 | `success_by_vol.csv`, `success_by_sector.csv` | Success by volatility regime and by sector |
 | `calibration.csv`, `fig8_calibration.png` | Out-of-sample log loss of the success map against the base rate |
-| `benchmarks.csv`, `barrier_designs.csv`, `alpha_vs_tsmom.csv` | Sharpe ratios by cost level, barrier designs, alpha on momentum |
+| `benchmarks.csv`, `barrier_designs.csv`, `alpha_vs_tsmom.csv` | Sharpe ratios by cost level, barrier designs with the trend filter after and before the one-trade rule, alpha on momentum (`_later`: with the same delay) |
 | `fig5_cpcv_sharpe.png`, `fig6_pbo_cscv.png`, `holdout.csv` | CPCV paths, PBO, holdout sizing rules |
 | `sensitivity.csv` | Filter threshold on CPCV paths and number of PBO blocks |
 | `time_budget.csv`, `portfolio_clock.csv` | Share of days and of variance by volatility and correlation regime |

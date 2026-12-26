@@ -1,24 +1,32 @@
 strategy,cost_mult,period,start,end,sharpe
 TSMOM 12 months,0.0,research,1991-03-26,2021-01-29,1.0059124626866076
 TSMOM 12 months,0.0,holdout,2021-02-01,2026-07-10,0.8240123816585923
+"TSMOM 12 months, one session later",0.0,research,1991-03-27,2021-01-29,0.97970961264847
+"TSMOM 12 months, one session later",0.0,holdout,2021-02-01,2026-07-10,0.7143177258726499
 "Donchian 40, always in",0.0,research,1990-08-24,2021-01-29,0.7325033792327463
 "Donchian 40, always in",0.0,holdout,2021-02-01,2026-07-10,0.3707883681410406
 "Donchian 40 breakouts, triple barrier",0.0,research,1990-04-05,2021-01-29,0.48627080645115517
 "Donchian 40 breakouts, triple barrier",0.0,holdout,2021-02-01,2026-07-10,0.6294254244739259
 TSMOM 12 months,1.0,research,1991-03-26,2021-01-29,0.866964290819388
 TSMOM 12 months,1.0,holdout,2021-02-01,2026-07-10,0.7041505646232498
+"TSMOM 12 months, one session later",1.0,research,1991-03-27,2021-01-29,0.8412106762558564
+"TSMOM 12 months, one session later",1.0,holdout,2021-02-01,2026-07-10,0.5940491394568076
 "Donchian 40, always in",1.0,research,1990-08-24,2021-01-29,0.620712675675747
 "Donchian 40, always in",1.0,holdout,2021-02-01,2026-07-10,0.2727484492719848
 "Donchian 40 breakouts, triple barrier",1.0,research,1990-04-05,2021-01-29,0.18684088004584387
 "Donchian 40 breakouts, triple barrier",1.0,holdout,2021-02-01,2026-07-10,0.3357532814196028
 TSMOM 12 months,2.0,research,1991-03-26,2021-01-29,0.72797568688269
 TSMOM 12 months,2.0,holdout,2021-02-01,2026-07-10,0.5842537529166617
+"TSMOM 12 months, one session later",2.0,research,1991-03-27,2021-01-29,0.702676296876598
+"TSMOM 12 months, one session later",2.0,holdout,2021-02-01,2026-07-10,0.4737374634329007
 "Donchian 40, always in",2.0,research,1990-08-24,2021-01-29,0.5089311453806132
 "Donchian 40, always in",2.0,holdout,2021-02-01,2026-07-10,0.174718840685502
 "Donchian 40 breakouts, triple barrier",2.0,research,1990-04-05,2021-01-29,-0.11268662527362783
 "Donchian 40 breakouts, triple barrier",2.0,holdout,2021-02-01,2026-07-10,0.042015147663635684
 TSMOM 12 months,4.0,research,1991-03-26,2021-01-29,0.4499467064336308
 TSMOM 12 months,4.0,holdout,2021-02-01,2026-07-10,0.34439464819693427
+"TSMOM 12 months, one session later",4.0,research,1991-03-27,2021-01-29,0.425570080338808
+"TSMOM 12 months, one session later",4.0,holdout,2021-02-01,2026-07-10,0.2330246916394229
 "Donchian 40, always in",4.0,research,1990-08-24,2021-01-29,0.2854318976920478
 "Donchian 40, always in",4.0,holdout,2021-02-01,2026-07-10,-0.021285963698647718
 "Donchian 40 breakouts, triple barrier",4.0,research,1990-04-05,2021-01-29,-0.7100611882102594

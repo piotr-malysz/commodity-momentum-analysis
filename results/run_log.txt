@@ -153,46 +153,64 @@ Donchian 40, always in                holdout        0.371       0.273       0.1
                                       research       0.733       0.621       0.509       0.285
 TSMOM 12 months                       holdout        0.824       0.704       0.584       0.344
                                       research       1.006       0.867       0.728       0.450
+TSMOM 12 months, one session later    holdout        0.714       0.594       0.474       0.233
+                                      research       0.980       0.841       0.703       0.426
 
 --- [BARRIERS] Breakout trades by barrier design (Donchian 40, equal risk per market) ---
-                                     design                  trades  cost_mult  events  mean_days  share_time_limit  sharpe_research  sharpe_holdout
-           2 daily sigma, 40 days (default)           all breakouts      1.000   12069      7.543             0.004            0.187           0.336
-           2 daily sigma, 40 days (default)           all breakouts      2.000   12069      7.543             0.004           -0.113           0.042
-           2 daily sigma, 40 days (default) with the 12-month trend      1.000    8329      7.512             0.004            0.453           0.560
-           2 daily sigma, 40 days (default) with the 12-month trend      2.000    8329      7.512             0.004            0.195           0.302
-                2 sigma x sqrt(10), 60 days           all breakouts      1.000    5234     35.255             0.266            0.334           0.079
-                2 sigma x sqrt(10), 60 days           all breakouts      2.000    5234     35.255             0.266            0.198          -0.046
-                2 sigma x sqrt(10), 60 days with the 12-month trend      1.000    3599     34.437             0.252            0.616           0.552
-                2 sigma x sqrt(10), 60 days with the 12-month trend      2.000    3599     34.437             0.252            0.506           0.452
-               2 sigma x sqrt(20), 120 days           all breakouts      1.000    3044     67.032             0.247            0.505           0.408
-               2 sigma x sqrt(20), 120 days           all breakouts      2.000    3044     67.032             0.247            0.400           0.314
-               2 sigma x sqrt(20), 120 days with the 12-month trend      1.000    2222     64.651             0.229            0.667           0.683
-               2 sigma x sqrt(20), 120 days with the 12-month trend      2.000    2222     64.651             0.229            0.582           0.607
-stop 2 sigma x sqrt(10), no target, 60 days           all breakouts      1.000    3939     48.502             0.633            0.404           0.067
-stop 2 sigma x sqrt(10), no target, 60 days           all breakouts      2.000    3939     48.502             0.633            0.299          -0.026
-stop 2 sigma x sqrt(10), no target, 60 days with the 12-month trend      1.000    2505     49.178             0.653            0.686           0.595
-stop 2 sigma x sqrt(10), no target, 60 days with the 12-month trend      2.000    2505     49.178             0.653            0.603           0.523
+                                     design                                trades  cost_mult  events  mean_days  share_time_limit  sharpe_research  sharpe_holdout
+           2 daily sigma, 40 days (default)                         all breakouts      1.000   12069      7.543             0.004            0.187           0.336
+           2 daily sigma, 40 days (default)                         all breakouts      2.000   12069      7.543             0.004           -0.113           0.042
+           2 daily sigma, 40 days (default)               with the 12-month trend      1.000    8329      7.512             0.004            0.453           0.560
+           2 daily sigma, 40 days (default)               with the 12-month trend      2.000    8329      7.512             0.004            0.195           0.302
+           2 daily sigma, 40 days (default) with the 12-month trend, filter first      1.000    8507      7.526             0.004            0.474           0.549
+           2 daily sigma, 40 days (default) with the 12-month trend, filter first      2.000    8507      7.526             0.004            0.214           0.289
+                2 sigma x sqrt(10), 60 days                         all breakouts      1.000    5234     35.255             0.266            0.334           0.079
+                2 sigma x sqrt(10), 60 days                         all breakouts      2.000    5234     35.255             0.266            0.198          -0.046
+                2 sigma x sqrt(10), 60 days               with the 12-month trend      1.000    3599     34.437             0.252            0.616           0.552
+                2 sigma x sqrt(10), 60 days               with the 12-month trend      2.000    3599     34.437             0.252            0.506           0.452
+                2 sigma x sqrt(10), 60 days with the 12-month trend, filter first      1.000    4116     34.846             0.259            0.615           0.557
+                2 sigma x sqrt(10), 60 days with the 12-month trend, filter first      2.000    4116     34.846             0.259            0.498           0.449
+               2 sigma x sqrt(20), 120 days                         all breakouts      1.000    3044     67.032             0.247            0.505           0.408
+               2 sigma x sqrt(20), 120 days                         all breakouts      2.000    3044     67.032             0.247            0.400           0.314
+               2 sigma x sqrt(20), 120 days               with the 12-month trend      1.000    2222     64.651             0.229            0.667           0.683
+               2 sigma x sqrt(20), 120 days               with the 12-month trend      2.000    2222     64.651             0.229            0.582           0.607
+               2 sigma x sqrt(20), 120 days with the 12-month trend, filter first      1.000    2694     65.794             0.232            0.670           0.445
+               2 sigma x sqrt(20), 120 days with the 12-month trend, filter first      2.000    2694     65.794             0.232            0.576           0.360
+stop 2 sigma x sqrt(10), no target, 60 days                         all breakouts      1.000    3939     48.502             0.633            0.404           0.067
+stop 2 sigma x sqrt(10), no target, 60 days                         all breakouts      2.000    3939     48.502             0.633            0.299          -0.026
+stop 2 sigma x sqrt(10), no target, 60 days               with the 12-month trend      1.000    2505     49.178             0.653            0.686           0.595
+stop 2 sigma x sqrt(10), no target, 60 days               with the 12-month trend      2.000    2505     49.178             0.653            0.603           0.523
+stop 2 sigma x sqrt(10), no target, 60 days with the 12-month trend, filter first      1.000    3076     49.043             0.651            0.627           0.415
+stop 2 sigma x sqrt(10), no target, 60 days with the 12-month trend, filter first      2.000    3076     49.043             0.651            0.537           0.335
 
 --- [ALPHA] Breakout portfolios regressed on 12-month TSMOM (unit volatility, Newey-West) ---
-                                                             strategy   period   corr   beta  alpha_sharpe  alpha_t
-                                               Donchian 40, always in research  0.458  0.458         0.210    1.274
-                                               Donchian 40, always in  holdout  0.486  0.486        -0.069   -0.184
-                          breakouts, 2 daily sigma, 40 days (default) research  0.315  0.315        -0.083   -0.483
-                          breakouts, 2 daily sigma, 40 days (default)  holdout  0.316  0.316         0.113    0.280
-           breakouts with the trend, 2 daily sigma, 40 days (default) research  0.583  0.583        -0.045   -0.305
-           breakouts with the trend, 2 daily sigma, 40 days (default)  holdout  0.607  0.607         0.133    0.371
-                               breakouts, 2 sigma x sqrt(10), 60 days research  0.451  0.451        -0.052   -0.306
-                               breakouts, 2 sigma x sqrt(10), 60 days  holdout  0.541  0.541        -0.302   -0.766
-                breakouts with the trend, 2 sigma x sqrt(10), 60 days research  0.749  0.749        -0.023   -0.181
-                breakouts with the trend, 2 sigma x sqrt(10), 60 days  holdout  0.798  0.798        -0.010   -0.036
-                              breakouts, 2 sigma x sqrt(20), 120 days research  0.550  0.550         0.036    0.221
-                              breakouts, 2 sigma x sqrt(20), 120 days  holdout  0.713  0.713        -0.094   -0.325
-               breakouts with the trend, 2 sigma x sqrt(20), 120 days research  0.787  0.787        -0.005   -0.042
-               breakouts with the trend, 2 sigma x sqrt(20), 120 days  holdout  0.849  0.849         0.086    0.409
-               breakouts, stop 2 sigma x sqrt(10), no target, 60 days research  0.476  0.476        -0.002   -0.015
-               breakouts, stop 2 sigma x sqrt(10), no target, 60 days  holdout  0.575  0.575        -0.337   -0.942
-breakouts with the trend, stop 2 sigma x sqrt(10), no target, 60 days research  0.750  0.750         0.047    0.382
-breakouts with the trend, stop 2 sigma x sqrt(10), no target, 60 days  holdout  0.806  0.806         0.027    0.108
+                                                                           strategy   period   corr   beta  alpha_sharpe  alpha_t  alpha_sharpe_later  alpha_t_later
+                                                             Donchian 40, always in research  0.458  0.458         0.210    1.274               0.226          1.362
+                                                             Donchian 40, always in  holdout  0.486  0.486        -0.069   -0.184              -0.012         -0.031
+                                        breakouts, 2 daily sigma, 40 days (default) research  0.315  0.315        -0.083   -0.483              -0.069         -0.400
+                                        breakouts, 2 daily sigma, 40 days (default)  holdout  0.316  0.316         0.113    0.280               0.151          0.374
+                         breakouts with the trend, 2 daily sigma, 40 days (default) research  0.583  0.583        -0.045   -0.305              -0.027         -0.184
+                         breakouts with the trend, 2 daily sigma, 40 days (default)  holdout  0.607  0.607         0.133    0.371               0.200          0.568
+           breakouts with the trend, filter first, 2 daily sigma, 40 days (default) research  0.579  0.579        -0.020   -0.136              -0.003         -0.018
+           breakouts with the trend, filter first, 2 daily sigma, 40 days (default)  holdout  0.603  0.603         0.124    0.334               0.190          0.522
+                                             breakouts, 2 sigma x sqrt(10), 60 days research  0.451  0.451        -0.052   -0.306              -0.038         -0.222
+                                             breakouts, 2 sigma x sqrt(10), 60 days  holdout  0.541  0.541        -0.302   -0.766              -0.240         -0.608
+                              breakouts with the trend, 2 sigma x sqrt(10), 60 days research  0.749  0.749        -0.023   -0.181              -0.005         -0.039
+                              breakouts with the trend, 2 sigma x sqrt(10), 60 days  holdout  0.798  0.798        -0.010   -0.036               0.080          0.297
+                breakouts with the trend, filter first, 2 sigma x sqrt(10), 60 days research  0.758  0.758        -0.033   -0.261              -0.014         -0.107
+                breakouts with the trend, filter first, 2 sigma x sqrt(10), 60 days  holdout  0.804  0.804        -0.009   -0.032               0.081          0.284
+                                            breakouts, 2 sigma x sqrt(20), 120 days research  0.550  0.550         0.036    0.221               0.050          0.303
+                                            breakouts, 2 sigma x sqrt(20), 120 days  holdout  0.713  0.713        -0.094   -0.325              -0.015         -0.051
+                             breakouts with the trend, 2 sigma x sqrt(20), 120 days research  0.787  0.787        -0.005   -0.042               0.013          0.108
+                             breakouts with the trend, 2 sigma x sqrt(20), 120 days  holdout  0.849  0.849         0.086    0.409               0.180          0.882
+               breakouts with the trend, filter first, 2 sigma x sqrt(20), 120 days research  0.804  0.804        -0.016   -0.139               0.002          0.018
+               breakouts with the trend, filter first, 2 sigma x sqrt(20), 120 days  holdout  0.857  0.857        -0.159   -0.732              -0.063         -0.302
+                             breakouts, stop 2 sigma x sqrt(10), no target, 60 days research  0.476  0.476        -0.002   -0.015               0.013          0.078
+                             breakouts, stop 2 sigma x sqrt(10), no target, 60 days  holdout  0.575  0.575        -0.337   -0.942              -0.273         -0.760
+              breakouts with the trend, stop 2 sigma x sqrt(10), no target, 60 days research  0.750  0.750         0.047    0.382               0.065          0.525
+              breakouts with the trend, stop 2 sigma x sqrt(10), no target, 60 days  holdout  0.806  0.806         0.027    0.108               0.116          0.468
+breakouts with the trend, filter first, stop 2 sigma x sqrt(10), no target, 60 days research  0.761  0.761        -0.023   -0.185              -0.004         -0.028
+breakouts with the trend, filter first, stop 2 sigma x sqrt(10), no target, 60 days  holdout  0.808  0.808        -0.153   -0.582              -0.064         -0.247
 
 = ROLL HANDLING DEMO (synthetic C1/C2) =
 roll dates: 238 (expiry calendar)
